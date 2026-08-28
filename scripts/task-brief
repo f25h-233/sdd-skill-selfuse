@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Extract one task's full text from an implementation plan into a file the
+# implementer reads in one call, so the task text never has to be pasted
+# through the controller's context.
+#
+# Usage: task-brief PLAN_FILE TASK_NUMBER [OUTFILE]
+# Default OUTFILE: <repo-root>/.superpowers/sdd/<plan-basename>/task-<N>-brief.md
+# (per plan and per worktree; concurrent runs of the SAME plan in the same
+# working tree share it).
+set -euo pipefail
+
+if [ $# -lt 2 ] || [ $# -gt 3 ]; then
+  echo "usage: task-brief PLAN_FILE TASK_NUMBER [OUTFILE]" >&2
+  exit 2
+fi
+
+plan=$1
+n=$2
+[ -f "$plan" ] || { echo "no such plan file: $plan" >&2; exit 2; }
+
+if [ $# -eq 3 ]; then
+  out=$3
+else
+  dir=$("$(cd "$(dirname "$0")" && pwd)/sdd-workspace" "$plan")
+  out="$dir/task-${n}-brief.md"
+fi
+
+# SDD_MILESTONE env var (optional): restrict milestone-style titles, e.g. SDD_MILESTONE=M3
+# matches "M3-T<N>" only (multiple milestones share T numbers, e.g. M0-T1 vs M3-T1).
+ms=${SDD_MILESTONE:-}
+awk -v n="$n" -v ms="$ms" '
+  # 撇号字符在 awk 内生成（sprintf %c 39）：bash 命令行传字面撇号会破坏本程序段的引号配对。
+  BEGIN { q = sprintf("%c", 39) }
+  /^```/ {
+    # 围栏只在 intask 内计数：任务标题之前的围栏配对可能被计划内嵌代码示例破坏
+    # （如计划内嵌的 ``` 代码示例），与本次提取无关。
+    if (intask) infence = !infence
+  }
+  !infence && /^#+[ \t]+(Task[ \t]+[0-9]+|M[0-9]+[ \t]*-[ \t]*T[0-9]+)/ {
+    # 兼容两种标题格式： "## Task 3" 与 "### M3-T3 · ..."
+    if (ms != "" && $0 !~ ("^#+[ \t]+" ms "[ \t]*-[ \t]*T")) { intask = 0; next }
+    # 撇号任务号（如 M4-T0 带撇号）：撇号并入任务号（调用方传 N="0" 加撇号）。
+    # 无撇号任务号（N=0）必须不匹配带撇号任务——撇号是别的任务号的一部分。
+    if ($0 ~ ("^#+[ \t]+M[0-9]+[ \t]*-[ \t]*T" n q)) { intask = 0; next }
+    intask = ($0 ~ ("^#+[ \t]+Task[ \t]+" n "([^0-9]|$)")) \
+          || ($0 ~ ("^#+[ \t]+M[0-9]+[ \t]*-[ \t]*T" n "([^0-9]|$)"))
+  }
+  intask { print }
+' "$plan" > "$out"
+
+if [ ! -s "$out" ]; then
+  echo "task ${n} not found in ${plan} (no heading matching 'Task ${n}')" >&2
+  exit 3
+fi
+
+echo "wrote ${out}: $(wc -l < "$out" | tr -d ' ') lines"

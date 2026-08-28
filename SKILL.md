@@ -1,0 +1,132 @@
+---
+name: sdd
+description: Spec-Driven Development（SDD）——经 M1–Mx 多轮实战验证的开发流程编排器。slash-only：仅在用户显式输入 /SDD 时运行（如「/SDD 开始 M2」「/SDD 做 X 模块」）。当用户要启动一个多任务、有设计规范（spec）的中大型实现计划时触发：写含完整代码的计划 → subagent 逐任务实现 → 双层审查（每任务 review + 最终全分支 opus review）→ 冒烟出口 → 记忆埋点。用户说「开始 Mx」「写计划」「按 SDD 流程来」「这轮做完审计一下」等涉及里程碑推进/计划执行/审查闭环的请求时也应提示可用本技能。单文件小改、纯研究任务不需要本技能。
+---
+
+# SDD — Spec-Driven Development
+
+**三问定适用：** ① 有 spec 或可写 spec？② 任务数 ≥3？③ 要跨会话续做？——全中是本技能场景；否则普通开发流程即可。
+
+**为什么有效（M1–Mx 三轮验证的战绩，这是本 skill 的存在理由）：**
+- 计划文本的缺陷不可怕——审查层会抓；可怕的是没有审查层。单 implementer 直跑会在冒烟当场崩。
+- 实战数字：M1 抓计划缺陷 14 处+边界裂缝 5 处；M2 抓 6+4+1 处；M3 抓 implementer 自抓 10+ 处、reviewer 抓 Critical 1+Important 2、冒烟抓 1。每轮 50→86→139 passed，全部当天闭环。
+- 核心机制 = **计划含完整代码（implementer 变转录工）+ 每任务双层审查 + 有界 fix loop + 冒烟出口 + ledger 恢复地图**。
+
+## 全流程总览（六阶段）
+
+```
+① 写计划(writing-plans) → ② 每任务闭环(派实现→审查→fix loop) → ③ 最终全分支审查(opus)
+→ ④ 冒烟=出口证据 → ⑤ 收尾(finishing-a-development-branch) → ⑥ 记忆埋点
+```
+
+里程碑命名 **M1 → Mx**（x 按项目体量：中大型引擎这类项目 M1-M4；小项目 M1-M2 就收；大项目可到 M10+）。每里程碑 = 一轮完整六阶段，出口标准写进 spec。
+
+---
+
+## 阶段① 写计划（质量决定一切，省下的往返最多）
+
+先调 `superpowers:writing-plans`，产出的计划必须满足：
+
+1. **含完整代码**：每个 Step 的代码块是可直接照抄的完整实现（不是"类似 Task N"、不是"加适当错误处理"）——implementer 变成转录工，判断任务全部留给审查层
+2. **TDD 红绿步骤**：每个任务 = 写失败测试 → 跑确认失败 → 实现 → 跑通过 → commit（独立 commit，消息明确）
+3. **逃逸舱**：计划里显式写"若断言数字/测试顺序与实现不符，按实际修正并报告"——implementer 无需请示，但必须报告偏差（报告文件是审查输入）。英文 "Escape hatch" 措辞等价（语义：与实现不符时按实现修正并报告，无需请示）
+4. **Interfaces 块**：每任务声明 Consumes/Produces（精确的函数签名、字段名、返回值类型）——子代理只见自己的任务，靠这块学相邻任务的接口
+5. **Global Constraints**：项目级硬约束（禁 import、编码、命名、版本下限）逐行列出，reviewer 拿它当注意力透镜
+6. **写完后自审三件套**：spec 覆盖对照表（每节 spec → 哪个任务）、占位符扫描（TBD/TODO/悬空 stub）、跨任务类型/签名一致性
+
+**计划写不好的代价**：implementer 在实现中反复发现计划缺陷（M3 实测每任务 1-3 处），虽然审查层兜得住，但每处都是往返。逃逸舱 + 完整代码显著减少往返。
+
+## 阶段② 每任务闭环
+
+### 前置（一次性的 Setup）
+
+- **workspace**：`bash <SDD>/scripts/sdd-workspace <计划路径>` → 打印本计划的目录（`.superpowers/sdd/<计划名>/`，git-ignored），存放 ledger/brief/报告/review-package。每计划独立目录，互不串读。
+- **ledger**：`<workspace>/progress.md`，首行 `# SDD ledger — plan: <计划路径>`。ledger 是恢复地图——会话压缩后靠它 + `git log` 续跑，绝不重派已完成任务。
+- **pre-flight 扫描**：读计划一次，扫描任务对（共享文件/接口）的一致性，写成表格入 ledger；发现问题当场裁决（Ruling）再开工。
+- 记下 BASE（`git rev-parse HEAD`）——review-package 用。
+
+### 每任务循环（task loop）
+
+```
+task-brief → 派 implementer → 收报告 → review-package → 派 reviewer → 裁决 findings → 闭环
+```
+
+1. **task-brief**：`bash <SDD>/scripts/task-brief <计划路径> N` → 提取任务 N 全文到 `task-N-brief.md`。brief 是需求的唯一来源——dispatch 只给：任务定位一句话 + brief 路径（"先读它，逐字使用"）+ 先前任务的接口/裁决 + 报告文件路径与契约。
+2. **派 implementer**（内置 Agent，模型按下面的分配表）：implementer 写完整报告到 `task-N-report.md`（文件是持久记忆），回话只留 ≤15 行契约（status/commit/测试摘要/concerns）。**implementer 禁止再派 subagent**（包括自己雇 reviewer——审查由 controller 统一派）。
+3. **review-package**：`bash <SDD>/scripts/review-package <计划路径> <BASE> <HEAD>` → 生成 diff 文件（reviewer 一次 Read 读完，diff 不进 controller 上下文）。BASE 用派发前记的 commit，**绝不**用 HEAD~1（会吞掉多 commit 任务）。
+4. **派 reviewer**（模型按分配表）：给 brief + report + diff 三路径 + Global Constraints 原文。要求双裁决：**Spec ✅/❌ + Task quality Approved/Needs changes**，findings 带 Severity（Critical/Important/Minor/⚠️）。
+5. **裁决**：
+   - Minor → 不进 loop，入 ledger 延迟清单（`Task N: minor (deferred): 一行`），最终 review triage
+   - Critical/Important → 进 fix loop
+   - ⚠️（无法从 diff 验证的项）→ controller 亲自核实（controller 持有计划与跨任务上下文），确认是缺口则按 failed spec 处理
+   - finding 与计划文本冲突 → **controller 裁决**（spec 是权威，计划是论证），Ruling 入 ledger 再动
+
+### fix loop（有界修复循环）
+
+- **1-3 轮 resume 原 implementer**（SendMessage，上下文热）；**4-5 轮换更强模型 + fresh implementer**（"前一个实现者试了 N 次，现在归你——先读报告文件看试过什么"）
+- 每轮 = 一次 fix dispatch + 一次 **scoped re-review**（review-package FIX_BASE..HEAD，re-reviewer 只裁决 ADDRESSED/NOT ADDRESSED + fix diff 内新破坏）
+- **5 轮 breaker**：停派，controller 逐条裁决（reviewer 错/可留/必须修），全部 Ruling 入 ledger。只在"每条路都是猜"时才停下问人。
+- **controller 永不亲手修**——上下文保持干净，修复必须过审查
+
+### 模型分配（三轮验证过的）
+
+| 角色 | 模型 | 理由 |
+|---|---|---|
+| implementer（转录型：计划含完整代码） | haiku | 计划=转录任务，haiku 一次成功或一轮修复 |
+| implementer（集成/冒烟/判断型） | sonnet | 多文件协调、模式匹配 |
+| task reviewer | sonnet | 独立审查的 judgment，按 diff 规模可降 haiku |
+| scoped re-reviewer | haiku/sonnet | 小 fix diff 用 haiku |
+| **最终全分支 review** | **opus（最贵模型当最后一道门）** | 一次读完全分支 diff + triage 延迟清单 |
+| fix loop 4-5 轮 | 比卡住的 implementer 至少高一档 | fresh eyes + 能力提升一步到位 |
+
+## 阶段③ 最终全分支 review
+
+- `review-package <计划> <MERGE_BASE> <HEAD>`（MERGE_BASE = 分支起点）→ 派 **opus** code-reviewer，带 ledger 的 deferred-minor/parked 清单做 triage（必须修/留下一里程碑/弃三档）
+- findings → **一个** fix agent 修全部（绝不 per-finding 派——成本爆炸）→ 一次 scoped re-review → 残余按 breaker 规则裁决
+- 没有第二个 fix wave——残余 load-bearing finding 在 finishing 时呈给用户
+
+## 阶段④ 冒烟 = 里程碑出口证据
+
+- 用**真实进程 + 真实数据**跑 spec 的出口标准（引擎类项目：真实显示端进程 + 真实数据源；其他项目类推）
+- 隔离：临时数据根（mktemp -d）+ 端口确认（占用则先请用户停，**杀进程前确认它是目标进程**——查 CommandLine）
+- Windows 坑：curl 命令行传中文 JSON body 会编码损坏 → 用 `--data @file`；GBK 控制台乱码是显示假象（文件 UTF-8 干净）
+- 冒烟输出附最终报告；冒烟抓到的 bug **立即走 scoped fix**（真实数据破坏优先，不等最终 review）
+
+## 阶段⑤ 收尾
+
+调 `superpowers:finishing-a-development-branch`：全量回归 → 环境检测 → 呈现选项（merge/push/keep）→ **推送 GitHub 前向用户确认**。
+
+## 阶段⑥ 记忆埋点
+
+更新项目记忆文件，写**下次会话钩子**（先读哪个文件、接续位置、执行方式、里程碑状态）——样板：`<项目>-progress.md`（首行 `**钩子：新会话先读此文件……**`）。新里程碑 = 更新 MEMORY.md 索引行。**无项目记忆目录（claude-mem 未启用）时，兜底写 repo 内 `docs/superpowers/progress/<项目>-progress.md`**——同一路径下次会话仍能找到（eval 验证过的做法）。
+
+---
+
+## 纪律红线（每轮都有人违反过，写死）
+
+1. **不跳过任务审查**——report 缺双裁决视为未完成
+2. **controller 不亲手修 findings**——派 fix agent
+3. **不静默丢弃 finding**——每个裁决都是 ledger 条目；"显然错的 finding"也要在 breaker 时记录
+4. **fix 必过 re-review**——"修复小，跳过"是回归的温床
+5. **不并行派多个 implementer**（共享文件冲突）
+6. **Minor 永不进 loop**——入 ledger 延迟清单，最终 review triage
+7. **reviewer 输入必须是文件**（brief/report/diff 三件套）——diff 永不进 controller 上下文
+8. **workspace 脚本从仓库根调用**——在 scripts 目录里 cd 会导致 workspace 解析错位
+
+## 与相邻技能的关系
+
+- `superpowers:writing-plans` = 阶段①的规范（SDD 在此之上加了完整代码+逃逸舱+Interfaces 三硬性）
+- `superpowers:subagent-driven-development` = 阶段②③的骨架（SDD = 实战定制版：模型分配表、ledger 格式、报告契约、冒烟出口、记忆埋点全是实测沉淀）
+- `superpowers:finishing-a-development-branch` = 阶段⑤
+- 本 skill 的 `scripts/` 自含 workspace/task-brief/review-package 三工具（复制自 superpowers，避免插件路径漂移）
+
+## 常见反模式速查
+
+| 念头 | 现实 |
+|---|---|
+| "计划差不多行了" | 计划=implementer 的作业指导书，缺陷每处都是往返 |
+| "这轮我自己修，派代理是开销" | controller 修复污染上下文且跳过审查 |
+| "再派一轮就收敛了" | 过了 5 轮是结构性失败——换模型 + fresh eyes |
+| "reviewer 肯定又要挑刺" | scoped re-review 只验证修复，不能漫游 |
+| "这个 finding 显然错，扔掉" | 只在 breaker 时裁决，每个裁决入 ledger |
+| "修复小，re-review 跳过" | 未审查的修复就是回归的入口 |
