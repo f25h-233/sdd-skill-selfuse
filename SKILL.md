@@ -1,6 +1,6 @@
 ---
 name: sdd
-description: Spec-Driven Development（SDD）——经 M1–Mx 多轮实战验证的开发流程编排器。slash-only：仅在用户显式输入 /SDD 时运行（如「/SDD 开始 M2」「/SDD 做 X 模块」）。当用户要启动一个多任务、有设计规范（spec）的中大型实现计划时触发：写含完整代码的计划 → subagent 逐任务实现 → 双层审查（每任务 review + 最终全分支 opus review）→ 冒烟出口 → 记忆埋点。用户说「开始 Mx」「写计划」「按 SDD 流程来」「这轮做完审计一下」等涉及里程碑推进/计划执行/审查闭环的请求时也应提示可用本技能。单文件小改、纯研究任务不需要本技能。
+description: Spec-Driven Development（SDD）——经 M1–Mx 多轮实战验证的开发流程编排器。slash-only：仅在用户显式输入 /SDD 时运行。三种执行模式：「/SDD」（或 /SDD pipeline）= 默认线性+审查流水化；「/SDD wave」= 依赖分波并行；「/SDD worktree」= git 隔离式并行。当用户要启动一个多任务、有设计规范（spec）的中大型实现计划时触发：写含完整代码的计划 → subagent 逐任务实现 → 双层审查（每任务 review + 最终全分支 opus review）→ 冒烟出口 → 记忆埋点。用户说「开始 Mx」「写计划」「按 SDD 流程来」「这轮做完审计一下」等涉及里程碑推进/计划执行/审查闭环的请求时也应提示可用本技能。单文件小改、纯研究任务不需要本技能。
 ---
 
 # SDD — Spec-Driven Development
@@ -15,11 +15,27 @@ description: Spec-Driven Development（SDD）——经 M1–Mx 多轮实战验�
 ## 全流程总览（六阶段）
 
 ```
-① 写计划(writing-plans) → ② 每任务闭环(派实现→审查→fix loop) → ③ 最终全分支审查(opus)
+① 写计划(writing-plans) → ② 任务执行(三种模式，见下) → ③ 最终全分支审查(opus)
 → ④ 冒烟=出口证据 → ⑤ 收尾(finishing-a-development-branch) → ⑥ 记忆埋点
 ```
 
-里程碑命名 **M1 → Mx**（x 按项目体量：中大型引擎这类项目 M1-M4；小项目 M1-M2 就收；大项目可到 M10+）。每里程碑 = 一轮完整六阶段，出口标准写进 spec。
+里程碑命名 **M1 → Mx**（x 按项目体量：中大型引擎这类项目 M1-M4；小项目 M1-M2 就收；大项目可到 M10+）。每里程碑 = 一轮完整六阶段，出口标准写进 spec。**模式是每次 /SDD 调用时的选择，记录进 ledger 首部**（`Mode: pipeline|wave|worktree`），续跑保持同模式。
+
+---
+
+## 模式选择（阶段② 的三种执行模式）
+
+| 模式 | 触发 | 并行单元 | 防冲突机制 | 适用 |
+|---|---|---|---|---|
+| **pipeline**（默认） | `/SDD` 或 `/SDD pipeline` | 无（实现线性）——审查与下一任务实现流水重叠 | 单 implementer 写代码，天然零冲突 | 默认。任务耦合深、计划缺陷率高、不确信并行收益时 |
+| **wave** | `/SDD wave` | 依赖分波，同波任务并行 | 写者表（文件所有权不重叠）+ 逃逸舱收紧 + 聚合点机械检测 + 波级窄审查 | 任务边界干净（不同模块/文件）的中大型计划 |
+| **worktree** | `/SDD worktree` | 每任务独立 git worktree，全并行 | 物理隔离——越界污染不了主工作区；merge 冲突=契约冲突信号 | 高耦合任务、边界算不准、pipeline 太慢而 wave 不敢上时 |
+
+**选择判据：**
+- 默认 **pipeline**——不知道选哪个就选它。
+- **wave** 的前提：计划阶段能划出"文件所有权互不重叠"的任务波（写者表检查通过）。第一波小试 2-3 任务，实测打架率再放宽（见下）。
+- **worktree** 是对"不敢并行但想并行"的答案：物理隔离兜底一切，代价是 merge 开销。
+- 判据写死：任务粒度太小（单任务半小时以内）、任务共享核心模块（Config/Context/Utils 多方会碰）、计划缺陷率高——这三类**禁用 wave**，走 pipeline 或 worktree。
 
 ---
 
@@ -29,55 +45,95 @@ description: Spec-Driven Development（SDD）——经 M1–Mx 多轮实战验�
 
 1. **含完整代码**：每个 Step 的代码块是可直接照抄的完整实现（不是"类似 Task N"、不是"加适当错误处理"）——implementer 变成转录工，判断任务全部留给审查层
 2. **TDD 红绿步骤**：每个任务 = 写失败测试 → 跑确认失败 → 实现 → 跑通过 → commit（独立 commit，消息明确）
-3. **逃逸舱**：计划里显式写"若断言数字/测试顺序与实现不符，按实际修正并报告"——implementer 无需请示，但必须报告偏差（报告文件是审查输入）。英文 "Escape hatch" 措辞等价（语义：与实现不符时按实现修正并报告，无需请示）
+3. **逃逸舱**：计划里显式写"若断言数字/测试顺序与实现不符，按实际修正并报告"——implementer 无需请示，但必须报告偏差（报告文件是审查输入）。英文 "Escape hatch" 措辞等价（语义：与实现不符时按实现修正并报告，无需请示）。**wave 模式下逃逸舱收紧**（见阶段②）
 4. **Interfaces 块**：每任务声明 Consumes/Produces（精确的函数签名、字段名、返回值类型）——子代理只见自己的任务，靠这块学相邻任务的接口
 5. **Global Constraints**：项目级硬约束（禁 import、编码、命名、版本下限）逐行列出，reviewer 拿它当注意力透镜
 6. **写完后自审三件套**：spec 覆盖对照表（每节 spec → 哪个任务）、占位符扫描（TBD/TODO/悬空 stub）、跨任务类型/签名一致性
+7. **Dependencies / Touches 声明**（wave/worktree 必填，pipeline 建议填）：每任务两行——`Dependencies: [Task N, Task M]`（前置任务）+ `Touches: [文件集]`（本任务将写的全部文件）。这是并行模式的边界契约：pre-flight 写者表靠它建，聚合点机械检测靠它判
 
-**计划写不好的代价**：implementer 在实现中反复发现计划缺陷（M3 实测每任务 1-3 处），虽然审查层兜得住，但每处都是往返。逃逸舱 + 完整代码显著减少往返。
+**计划写不好的代价**：implementer 在实现中反复发现计划缺陷（M3 实测每任务 1-3 处），虽然审查层兜得住，但每处都是往返。逃逸舱 + 完整代码显著减少往返。**wave 模式下计划缺陷的代价翻倍**——缺陷会同时漂移、互相矛盾（见 wave 节），所以 wave 对计划质量要求更高。
 
-## 阶段② 每任务闭环
+---
 
-### 前置（一次性的 Setup）
+## 阶段② 任务执行（三种模式）
+
+### 前置（一次性的 Setup，三种模式共用）
 
 - **workspace**：`bash <SDD>/scripts/sdd-workspace <计划路径>` → 打印本计划的目录（`.superpowers/sdd/<计划名>/`，git-ignored），存放 ledger/brief/报告/review-package。每计划独立目录，互不串读。
-- **ledger**：`<workspace>/progress.md`，首行 `# SDD ledger — plan: <计划路径>`。ledger 是恢复地图——会话压缩后靠它 + `git log` 续跑，绝不重派已完成任务。
-- **pre-flight 扫描**：读计划一次，扫描任务对（共享文件/接口）的一致性，写成表格入 ledger；发现问题当场裁决（Ruling）再开工。
+- **ledger**：`<workspace>/progress.md`，首行 `# SDD ledger — plan: <计划路径>`，第二行 `Mode: pipeline|wave|worktree`。ledger 是恢复地图——会话压缩后靠它 + `git log` 续跑，绝不重派已完成任务。
+- **pre-flight 扫描**（wave/worktree 必做，pipeline 做共享文件/接口一致性版）：
+  - 读计划一次，扫描任务对（共享文件/接口）的一致性，写成表格入 ledger；发现问题当场裁决（Ruling）再开工
+  - **写者表**（wave/worktree）：文件 → 写它的任务列表，从各任务 Touches 汇总。发现同一文件被多个任务写 → 拆波或标共享文件走顺序
+  - **分波**（wave）：按 Dependencies 建任务 DAG，拓扑分波——wave 0 = 无依赖任务，wave k = 只依赖前 k-1 波的任务。同波内**文件所有权互不重叠**是硬门槛。波数 ≤3-4（GSD 原话：并行给 "a handful of non-overlapping plans"，不是 dozens）
 - 记下 BASE（`git rev-parse HEAD`）——review-package 用。
 
-### 每任务循环（task loop）
+### 模式 A：pipeline（默认）——线性实现 + 审查流水化
 
 ```
-task-brief → 派 implementer → 收报告 → review-package → 派 reviewer → 裁决 findings → 闭环
+task-brief → 派 implementer(N) → 【立即派 implementer(N+1)，同时】→ 收报告 → review-package → 派 reviewer → 裁决 → 闭环
 ```
 
 1. **task-brief**：`bash <SDD>/scripts/task-brief <计划路径> N` → 提取任务 N 全文到 `task-N-brief.md`。brief 是需求的唯一来源——dispatch 只给：任务定位一句话 + brief 路径（"先读它，逐字使用"）+ 先前任务的接口/裁决 + 报告文件路径与契约。
-2. **派 implementer**（内置 Agent，模型按下面的分配表）：implementer 写完整报告到 `task-N-report.md`（文件是持久记忆），回话只留 ≤15 行契约（status/commit/测试摘要/concerns）。**implementer 禁止再派 subagent**（包括自己雇 reviewer——审查由 controller 统一派）。
-3. **review-package**：`bash <SDD>/scripts/review-package <计划路径> <BASE> <HEAD>` → 生成 diff 文件（reviewer 一次 Read 读完，diff 不进 controller 上下文）。BASE 用派发前记的 commit，**绝不**用 HEAD~1（会吞掉多 commit 任务）。
-4. **派 reviewer**（模型按分配表）：给 brief + report + diff 三路径 + Global Constraints 原文。要求双裁决：**Spec ✅/❌ + Task quality Approved/Needs changes**，findings 带 Severity（Critical/Important/Minor/⚠️）。
-5. **裁决**：
+2. **派 implementer**（内置 Agent，模型按分配表）：implementer 写完整报告到 `task-N-report.md`（文件是持久记忆），回话只留 ≤15 行契约（status/commit/测试摘要/concerns）。**implementer 禁止再派 subagent**（包括自己雇 reviewer——审查由 controller 统一派）。
+3. **审查流水化**：任务 N 的 implementer 一收报告，**立即同时**做两件事——派任务 N+1 的 implementer + 构建任务 N 的 review-package。实现与审查两条流水线重叠，吃掉"实现等审查"的空转。**若任务 N 的 Ruling 影响下游接口**：SendMessage 通知正在跑的下游 implementer（上下文热），或入 ledger 待下游任务收尾时核对。
+4. **review-package**：`bash <SDD>/scripts/review-package <计划路径> <BASE> <HEAD>` → 生成 diff 文件（reviewer 一次 Read 读完，diff 不进 controller 上下文）。BASE 用派发前记的 commit，**绝不**用 HEAD~1（会吞掉多 commit 任务）。
+5. **派 reviewer**（模型按分配表）：给 brief + report + diff 三路径 + Global Constraints 原文。要求双裁决：**Spec ✅/❌ + Task quality Approved/Needs changes**，findings 带 Severity（Critical/Important/Minor/⚠️）。
+6. **裁决**：
    - Minor → 不进 loop，入 ledger 延迟清单（`Task N: minor (deferred): 一行`），最终 review triage
    - Critical/Important → 进 fix loop
    - ⚠️（无法从 diff 验证的项）→ controller 亲自核实（controller 持有计划与跨任务上下文），确认是缺口则按 failed spec 处理
    - finding 与计划文本冲突 → **controller 裁决**（spec 是权威，计划是论证），Ruling 入 ledger 再动
 
-### fix loop（有界修复循环）
+### 模式 B：wave —— 依赖分波并行
+
+**波内并行纪律（这是"不打架"的全部前提，违反任何一条立即拆波/回退 pipeline）：**
+1. 同波任务文件所有权互不重叠（写者表在 pre-flight 已建，派发前逐波复核）
+2. **逃逸舱收紧**：波内 implementer 只允许修自己 `Touches:` 声明内的文件；发现需要摸出边界 → **停下报告 controller，等裁决**（pipeline 的逃逸舱是"按实际修正+报告"，wave 收紧为"报告+等裁决"；controller 裁决是移出本波转顺序，或改走 worktree）
+3. 每波收齐 = **同步点**，三件事按序做：
+   - **全量测试**（不是单任务测试）——共享接口的语义断裂在这里暴露，这是最便宜的契约检测器
+   - **机械越界检查**：`git diff --name-only`（波起始 BASE..HEAD）对照写者表，波外文件 = 违规，标红入 ledger，进波级 fix loop
+   - **波级窄审查**：一个 reviewer（sonnet）只裁一件事——波内各任务 report 的 Produces vs 下游 Consumes vs spec 的 Interfaces 块一致性（不需要全 diff，轻量）
+4. **打架率自适应**：p = 波级 finding 数 ÷ 波内任务数。第一波小试 2-3 任务；p=0 放宽波宽；p>0.3 下一波缩窄，连续两波 p>0.3 → **回退 pipeline 或转 worktree**（打架率高说明计划划分失败，该修的是计划不是硬扛并行）
+
+**review 分层（波级负担不乘性）：**
+- 任务级 review **保留**——每任务独立 reviewer 审自己的 brief+report+diff（职责与 pipeline 完全相同）
+- 波级只加两个免费/轻量层：全量测试（机械）+ 波级窄审查（一个 sonnet 只核接口一致性）
+- 最终全分支 opus review 不变——永远顺序跑，覆盖并行产生的集成问题
+
+**fix loop（wave 版）：**
+- 任务级 finding → 回该任务 implementer 修（scoped，不阻塞同波其他任务；同步点等它）
+- 波级 finding（接口矛盾/越界）→ controller 裁决归属 → 对应 implementer 修 → **重聚合**（重跑同步点三件事）
+- 5 轮 breaker 规则同 pipeline
+
+### 模式 C：worktree —— git 物理隔离并行
+
+1. 每个任务一个独立 worktree：`git worktree add <path> -b sdd-task-N`（或 EnterWorktree / `superpowers:using-git-worktrees`）
+2. implementer 在自己的 worktree 里走完整任务闭环（TDD 红绿 + 独立 commit）——**它改什么都碰不到主工作区**，这是物理白名单，不依赖任何提示词
+3. 收齐后 controller 在主工作区**顺序 merge**（`git merge --no-ff` 或 cherry-pick）各任务分支
+4. **merge 冲突 = 契约冲突信号，不是事故**（OpenSpec 哲学）：两个任务对同一接口的认知不一致，正是 spec 需要修正的证据。controller 逐条裁决，Ruling 入 ledger
+5. 每 merge 一个任务：全量测试 → 任务级 review（同 pipeline）→ 再 merge 下一个
+6. 越界检测：merge 时以 Touches 对照各任务分支实际改动，越界 commit 标红入 ledger（物理隔离已防污染，检测只为追溯与修计划）
+
+### fix loop（pipeline 共有机制）
 
 - **1-3 轮 resume 原 implementer**（SendMessage，上下文热）；**4-5 轮换更强模型 + fresh implementer**（"前一个实现者试了 N 次，现在归你——先读报告文件看试过什么"）
 - 每轮 = 一次 fix dispatch + 一次 **scoped re-review**（review-package FIX_BASE..HEAD，re-reviewer 只裁决 ADDRESSED/NOT ADDRESSED + fix diff 内新破坏）
 - **5 轮 breaker**：停派，controller 逐条裁决（reviewer 错/可留/必须修），全部 Ruling 入 ledger。只在"每条路都是猜"时才停下问人。
 - **controller 永不亲手修**——上下文保持干净，修复必须过审查
 
-### 模型分配（三轮验证过的）
+### 模型分配（三轮验证过的 + wave 窄审查）
 
 | 角色 | 模型 | 理由 |
 |---|---|---|
 | implementer（转录型：计划含完整代码） | haiku | 计划=转录任务，haiku 一次成功或一轮修复 |
 | implementer（集成/冒烟/判断型） | sonnet | 多文件协调、模式匹配 |
 | task reviewer | sonnet | 独立审查的 judgment，按 diff 规模可降 haiku |
+| **wave 窄审查（接口一致性）** | sonnet | 只裁 Produces/Consumes 一致性，轻量 |
 | scoped re-reviewer | haiku/sonnet | 小 fix diff 用 haiku |
 | **最终全分支 review** | **opus（最贵模型当最后一道门）** | 一次读完全分支 diff + triage 延迟清单 |
 | fix loop 4-5 轮 | 比卡住的 implementer 至少高一档 | fresh eyes + 能力提升一步到位 |
+
+---
 
 ## 阶段③ 最终全分支 review
 
@@ -98,7 +154,7 @@ task-brief → 派 implementer → 收报告 → review-package → 派 reviewer
 
 ## 阶段⑥ 记忆埋点
 
-更新项目记忆文件，写**下次会话钩子**（先读哪个文件、接续位置、执行方式、里程碑状态）——样板：`<项目>-progress.md`（首行 `**钩子：新会话先读此文件……**`）。新里程碑 = 更新 MEMORY.md 索引行。**无项目记忆目录（claude-mem 未启用）时，兜底写 repo 内 `docs/superpowers/progress/<项目>-progress.md`**——同一路径下次会话仍能找到（eval 验证过的做法）。
+更新项目记忆文件，写**下次会话钩子**（先读哪个文件、接续位置、执行方式、里程碑状态、**模式**）——样板：`<项目>-progress.md`（首行 `**钩子：新会话先读此文件……**`）。新里程碑 = 更新 MEMORY.md 索引行。**无项目记忆目录（claude-mem 未启用）时，兜底写 repo 内 `docs/superpowers/progress/<项目>-progress.md`**——同一路径下次会话仍能找到（eval 验证过的做法）。
 
 ---
 
@@ -108,15 +164,19 @@ task-brief → 派 implementer → 收报告 → review-package → 派 reviewer
 2. **controller 不亲手修 findings**——派 fix agent
 3. **不静默丢弃 finding**——每个裁决都是 ledger 条目；"显然错的 finding"也要在 breaker 时记录
 4. **fix 必过 re-review**——"修复小，跳过"是回归的温床
-5. **不并行派多个 implementer**（共享文件冲突）
+5. **默认不并行派 implementer**——只允许 wave/worktree 模式的并行条件满足时并行：wave 必须写者表检查通过 + 逃逸舱收紧 + 同步点三件事全做；worktree 必须物理隔离 + merge 点测试。违反即回退 pipeline
 6. **Minor 永不进 loop**——入 ledger 延迟清单，最终 review triage
 7. **reviewer 输入必须是文件**（brief/report/diff 三件套）——diff 永不进 controller 上下文
 8. **workspace 脚本从仓库根调用**——在 scripts 目录里 cd 会导致 workspace 解析错位
+9. **wave 逃逸舱不放宽**——"越界改一个文件而已"是波内打架的头号入口，报告 + 等裁决，不走逃逸舱
+10. **打架率必须实测并记 ledger**——"这波肯定不打架"是预测不是事实；p 值决定下波放宽还是回退
 
 ## 与相邻技能的关系
 
-- `superpowers:writing-plans` = 阶段①的规范（SDD 在此之上加了完整代码+逃逸舱+Interfaces 三硬性）
+- `superpowers:writing-plans` = 阶段①的规范（SDD 在此之上加了完整代码+逃逸舱+Interfaces+Dependencies/Touches 四硬性）
 - `superpowers:subagent-driven-development` = 阶段②③的骨架（SDD = 实战定制版：模型分配表、ledger 格式、报告契约、冒烟出口、记忆埋点全是实测沉淀）
+- `superpowers:dispatching-parallel-agents` = wave 模式的并行纪律来源（独立性 + 无共享状态两道门槛）
+- `superpowers:using-git-worktrees` = worktree 模式的操作规范
 - `superpowers:finishing-a-development-branch` = 阶段⑤
 - 本 skill 的 `scripts/` 自含 workspace/task-brief/review-package 三工具（复制自 superpowers，避免插件路径漂移）
 
@@ -124,9 +184,13 @@ task-brief → 派 implementer → 收报告 → review-package → 派 reviewer
 
 | 念头 | 现实 |
 |---|---|
-| "计划差不多行了" | 计划=implementer 的作业指导书，缺陷每处都是往返 |
+| "计划差不多行了" | 计划=implementer 的作业指导书，缺陷每处都是往返；wave 模式下翻倍 |
 | "这轮我自己修，派代理是开销" | controller 修复污染上下文且跳过审查 |
 | "再派一轮就收敛了" | 过了 5 轮是结构性失败——换模型 + fresh eyes |
 | "reviewer 肯定又要挑刺" | scoped re-review 只验证修复，不能漫游 |
 | "这个 finding 显然错，扔掉" | 只在 breaker 时裁决，每个裁决入 ledger |
 | "修复小，re-review 跳过" | 未审查的修复就是回归的入口 |
+| "这波肯定不打架" | 写者表检查不过就是会打架——先拆波再开工 |
+| "并行反正快，先跑了再说" | 打架率 p 高时并行倒亏（fix loop 串行化吃掉收益）——第一波小试，实测 p 再放宽 |
+| "越界改一个文件而已"（波内） | wave 逃逸舱收紧：停下报告等裁决，或移出本波 |
+| "wave 不行就上 worktree"（无脑） | worktree 是"不敢并行但想并行"的答案，但 merge 有开销——先修计划再谈并行 |

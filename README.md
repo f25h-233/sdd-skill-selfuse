@@ -18,11 +18,21 @@ SDD 把「大计划 + 多任务 + 跨会话」的中大型开发变成流水线�
 ## 全流程（六阶段）
 
 ```
-① 写计划(writing-plans) → ② 每任务闭环(派实现→审查→fix loop) → ③ 最终全分支审查(opus)
+① 写计划(writing-plans) → ② 任务执行(三模式) → ③ 最终全分支审查(opus)
 → ④ 冒烟=出口证据 → ⑤ 收尾(finishing-a-development-branch) → ⑥ 记忆埋点
 ```
 
 里程碑命名 **M1 → Mx**（x 按项目体量：中大型引擎这类项目 M1-M4；小项目 M1-M2 就收；大项目可到 M10+）。每里程碑 = 一轮完整六阶段，出口标准写进 spec。
+
+## 执行模式（阶段②，每次 /SDD 调用时选择，入 ledger）
+
+| 模式 | 触发 | 并行单元 | 防冲突机制 | 适用 |
+|---|---|---|---|---|
+| **pipeline**（默认） | `/SDD` 或 `/SDD pipeline` | 无（实现线性）——审查与下一任务实现流水重叠 | 单 implementer 写代码，天然零冲突 | 默认；任务耦合深/计划缺陷率高时 |
+| **wave** | `/SDD wave` | 依赖分波，同波任务并行 | 写者表（文件所有权不重叠）+ 逃逸舱收紧 + 聚合点机械检测 + 波级窄审查 | 任务边界干净的中大型计划 |
+| **worktree** | `/SDD worktree` | 每任务独立 git worktree，全并行 | 物理隔离——越界污染不了主工作区；merge 冲突=契约冲突信号 | 高耦合任务、边界算不准时 |
+
+wave/worktree 的并行纪律与打架率自适应详见 SKILL.md——**默认 pipeline，wave 第一波小试 2-3 任务，实测打架率 p 再放宽，p 高回退**。
 
 ## 核心机制
 
@@ -30,21 +40,23 @@ SDD 把「大计划 + 多任务 + 跨会话」的中大型开发变成流水线�
 
 - **含完整代码**：每个 Step 的代码块是可直接照抄的完整实现——implementer 变成转录工，判断任务全部留给审查层
 - **TDD 红绿步骤**：每任务 = 写失败测试 → 跑确认失败 → 实现 → 跑通过 → 独立 commit
-- **逃逸舱（Escape hatch）**：断言数字/测试顺序与实现不符时，implementer 按实际修正并报告，无需请示
+- **逃逸舱（Escape hatch）**：断言数字/测试顺序与实现不符时，implementer 按实际修正并报告，无需请示（wave 模式收紧为"报告+等裁决"）
 - **Interfaces 块**：每任务声明 Consumes/Produces——子代理只见自己的任务，靠这块学相邻任务的接口
+- **Dependencies / Touches 声明**（wave/worktree 必填）：前置任务 + 本任务将写的全部文件——并行模式的边界契约，写者表与聚合点机械检测靠它
 - **Global Constraints**：项目级硬约束逐行列出，reviewer 拿它当注意力透镜
 - **自审三件套**：spec 覆盖对照表、占位符扫描（TBD/TODO/悬空 stub）、跨任务签名一致性
 
-### 阶段② 每任务闭环
+### 阶段② 任务执行（pipeline 闭环；wave/worktree 见 SKILL.md）
 
 ```
-task-brief → 派 implementer → 收报告 → review-package → 派 reviewer → 裁决 findings → 闭环
+task-brief → 派 implementer(N) → 【立即派 implementer(N+1)，同时】→ 收报告 → review-package → 派 reviewer → 裁决 findings → 闭环
 ```
 
-- **ledger**：`.superpowers/sdd/<计划名>/progress.md`——恢复地图，会话压缩后靠它 + `git log` 续跑，绝不重派已完成任务
+- **ledger**：`.superpowers/sdd/<计划名>/progress.md`——恢复地图（含 Mode 行），会话压缩后靠它 + `git log` 续跑，绝不重派已完成任务
 - **双裁决**：Spec ✅/❌ + Task quality Approved/Needs changes，findings 带 Severity（Critical/Important/Minor/⚠️）
 - **有界 fix loop**：1-3 轮 resume 原 implementer；4-5 轮换更强模型 + fresh implementer；5 轮 breaker 停派，controller 逐条裁决
 - **controller 永不亲手修**——上下文保持干净，修复必须过审查
+- **wave/worktree 模式**：分波规则、逃逸舱收紧、聚合点机械检测、波级窄审查、打架率自适应、worktree merge 纪律——完整规范见 SKILL.md「阶段② 任务执行（三种模式）」
 
 ### 模型分配（三轮验证过的）
 
@@ -53,6 +65,7 @@ task-brief → 派 implementer → 收报告 → review-package → 派 reviewer
 | implementer（转录型：计划含完整代码） | haiku | 计划=转录任务，haiku 一次成功或一轮修复 |
 | implementer（集成/冒烟/判断型） | sonnet | 多文件协调、模式匹配 |
 | task reviewer | sonnet | 独立审查的 judgment，按 diff 规模可降 haiku |
+| wave 窄审查（接口一致性） | sonnet | 只裁 Produces/Consumes 一致性，轻量 |
 | scoped re-reviewer | haiku/sonnet | 小 fix diff 用 haiku |
 | **最终全分支 review** | **opus（最贵模型当最后一道门）** | 一次读完全分支 diff + triage 延迟清单 |
 | fix loop 4-5 轮 | 比卡住的 implementer 至少高一档 | fresh eyes + 能力提升一步到位 |
@@ -74,7 +87,7 @@ task-brief → 派 implementer → 收报告 → review-package → 派 reviewer
 2. **controller 不亲手修 findings**——派 fix agent
 3. **不静默丢弃 finding**——每个裁决都是 ledger 条目
 4. **fix 必过 re-review**——"修复小，跳过"是回归的温床
-5. **不并行派多个 implementer**（共享文件冲突）
+5. **默认不并行派 implementer**——只允许 wave/worktree 模式的并行条件满足时并行（wave 必须写者表检查通过 + 逃逸舱收紧 + 同步点三件事全做；worktree 必须物理隔离 + merge 点测试）；违反即回退 pipeline
 6. **Minor 永不进 loop**——入 ledger 延迟清单，最终 review triage
 7. **reviewer 输入必须是文件**（brief/report/diff 三件套）
 8. **workspace 脚本从仓库根调用**——在 scripts 目录里 cd 会导致 workspace 解析错位
@@ -107,8 +120,10 @@ task-brief → 派 implementer → 收报告 → review-package → 派 reviewer
 
 | 触发 | 作用 |
 |---|---|
-| `/SDD` | 启动 SDD 流程（三问定适用：spec？≥3 任务？跨会话？） |
-| `/SDD 开始 Mx` | 推进里程碑：写计划 → 逐任务闭环 → 全分支审查 → 冒烟 → 收尾 |
+| `/SDD` 或 `/SDD pipeline` | 启动 SDD 流程，pipeline 模式（默认：线性实现 + 审查流水化；三问定适用：spec？≥3 任务？跨会话？） |
+| `/SDD wave` | wave 模式：依赖分波并行（写者表检查通过的任务群；第一波小试 + 打架率自适应） |
+| `/SDD worktree` | worktree 模式：每任务独立 git worktree 全并行，物理隔离 + 顺序 merge |
+| `/SDD 开始 Mx` | 推进里程碑：写计划 → 任务执行（模式自选）→ 全分支审查 → 冒烟 → 收尾 |
 | `/SDD 做 X 模块` | 对单个模块执行一轮完整六阶段 |
 | 提示时机 | 「开始 Mx」「写计划」「按 SDD 流程来」「这轮做完审计一下」 |
 
@@ -149,6 +164,18 @@ task-brief → 派 implementer → 收报告 → review-package → 派 reviewer
 | independent reviewer + 拒绝两次自动 debug | 双层审查 + 有界 fix loop（1-3 轮 resume，4-5 轮换强模型） |
 | Learnings 经 `## Implementation Notes` 前向传播 | implementer 报告文件（task-N-report.md）持久化 |
 | 1 task per iteration，可中断续跑 | ledger 恢复地图（`.superpowers/sdd/<计划>/progress.md`） |
+
+### 并行执行机制对照（2026-08-29 调研，本 skill 三种模式的出处）
+
+| 方案 | 并行单元 | 防"代码打架"机制 | 本 skill 的对应 |
+|---|---|---|---|
+| spec-kit | `[P]` 标记任务 → sub-agent（每 agent 只拿"一个任务+计划摘录"） | spec/plan/tasks.md 契约 + 主 agent 靠 tasks.md 状态续跑 | wave 模式的上下文分片思路 |
+| cc-sdd | **spec 层面**并行（`/kiro-spec-batch`），实现保持顺序 | 跨 spec 审查抓矛盾/职责重叠/接口错配 | pipeline 默认模式 + 波级窄审查（接口一致性） |
+| OpenSpec | change = 文件夹 + branch + PR | git 分支物理隔离；冲突只在共享 `specs/` 需求库出现，官方定性"这是特性：git 告诉你两个变更对系统行为的认知不一致" | worktree 模式 |
+| GSD Core | 依赖 wave："executors in the same wave touch non-overlapping concerns" | 计划阶段排 wave + plan-checker 开工前抓重叠 + 每 wave 收齐后 orchestrator merge state | wave 模式（写者表 + 分波 + 同步点） |
+| superpowers | 独立问题域 | 独立性 + 无共享状态两道门槛 | wave 模式的并行纪律来源 |
+
+设计取舍：**默认 pipeline（实现单线程零冲突）**，wave 只在写者表检查通过时启用且第一波小试 + 打架率实测自适应，worktree 用物理隔离兜底"不敢并行但想并行"的场景——并行省下的时间如果被串行化的 fix loop 吃回去，就是负收益，所以打架率 p 是实测参数而不是赌注。
 
 ### Claude Code 生态的调度式架构
 
