@@ -128,6 +128,47 @@ task-brief → 派 implementer → 收报告 → review-package → 派 reviewer
 **没有 superpowers 插件能用吗？**
 能。SDD 的 `scripts/` 自含 workspace/task-brief/review-package 三工具，不依赖插件路径。只是阶段①写计划时建议参考 `writing-plans` 的规范。
 
+## Related work（同理念项目，star 数截至 2026-08）
+
+「主 agent 只调度、implementer/reviewer 干活，上下文不膨胀」不是孤例——Spec-Driven Development 已是一条被验证的赛道：
+
+### SDD 赛道（同名同理念）
+
+| 项目 | ⭐ | 说明 |
+|---|---|---|
+| [github/spec-kit](https://github.com/github/spec-kit) | 132k | **GitHub 官方**的 SDD 工具包 |
+| [Fission-AI/OpenSpec](https://github.com/Fission-AI/OpenSpec) | 66k | Spec-driven development (SDD) for AI coding assistants |
+| [gsd-build/get-shit-done](https://github.com/gsd-build/get-shit-done) | 65k | Meta-prompting、context engineering + spec-driven |
+| [gotalab/cc-sdd](https://github.com/gotalab/cc-sdd) | 3.6k | 与本 skill 逐机制趋同的独立实现（见下） |
+
+**gotalab/cc-sdd**（2025-07 创建，独立开发，与本文档互不知情）与本 skill 的机制对照——「好用的设计总是趋同」的实证：
+
+| cc-sdd | 本 skill |
+|---|---|
+| 每任务 fresh implementer 跑 TDD（RED→GREEN） | 每任务 TDD 红绿步骤 + 独立 implementer |
+| independent reviewer + 拒绝两次自动 debug | 双层审查 + 有界 fix loop（1-3 轮 resume，4-5 轮换强模型） |
+| Learnings 经 `## Implementation Notes` 前向传播 | implementer 报告文件（task-N-report.md）持久化 |
+| 1 task per iteration，可中断续跑 | ledger 恢复地图（`.superpowers/sdd/<计划>/progress.md`） |
+
+### Claude Code 生态的调度式架构
+
+| 项目 | ⭐ | 说明 |
+|---|---|---|
+| [wshobson/agents](https://github.com/wshobson/agents) | 39k | 生态最火的 agentic 插件市场，orchestrator + 专业 subagents |
+| [UfoMiao/zcf](https://github.com/UfoMiao/zcf) | 6k | Zero-Config Code Flow for Claude Code & Codex |
+| [Doriandarko/maestro](https://github.com/Doriandarko/maestro) | 4.4k | 专为 Claude Opus 编排 subagents 设计 |
+| [obra/superpowers](https://github.com/obra/superpowers) | — | 本 skill 阶段①⑤的规范来源（writing-plans / finishing-a-development-branch） |
+
+### 框架级多 agent（理念同源，更重）
+
+OpenHands（85k）、MetaGPT（70k，角色化软件公司流水线）、AutoGen（61k）、CrewAI（58k）、LangGraph（41k）、smolagents（29k）。
+
+### 本 skill 的差异化
+
+同类项目都验证了「上下文隔离 + 调度式 = 等效无限上下文」的核心主张，但有一个机制目前未见于其他项目：
+
+> **「计划含完整代码，implementer 变转录工，判断全部留给审查层」**——cc-sdd 是 spec as contract（边界契约），OpenSpec/spec-kit 管规范不管实现转录。审查层因此能抓计划缺陷（三轮实测 14/6/10 处），这是 SDD 独有的杠杆。
+
 ## License
 
 [MIT](LICENSE) © 2026 f25h-233
