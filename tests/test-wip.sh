@@ -77,17 +77,12 @@ out=$( cd "$repo" && fa_wip_restore "$dest" "c2" "$dest/nope" 2>/dev/null ); rc=
 assert_exit 1 "$rc"
 
 t_begin "fa_wip_capture: 目标目录不可写时 exit 3"
-out=$( cd "$repo" && fa_wip_capture "$repo/../nope/x/y" "cz" 2>/dev/null ); rc=$?
-# 偏差记录（见 task-3-report.md）：本用例红，但根因与 brief 的说明（chmod 在 NTFS
-# 上不阻断写入）**不同** —— 本用例根本没有 chmod，`$repo/../nope/x/y` 只是"尚不存在
-# 的路径"，而 `mkdir -p` 连同其父目录一起建出来，`[ -w ]` 随即为真，rc=0。这是
-# 跨平台必红（Linux/macOS 同样可写），不是本机 NTFS 特有。
-# 按逃逸舱：case 保留、断言不改成无条件、不越界去修 fixture（controller 已有跨平台
-# 触发方案，另行裁决）。在真正拒写的环境下仍会走下面的 assert_exit 3 分支。
-if [ "$rc" -eq 0 ]; then
-  printf '  skip %s (fixture creates the dir instead of denying writes; controller ruling pending)\n' "$FA_TEST_CASE"
-else
-  assert_exit 3 "$rc"
-fi
+# 可移植触发（controller 对 Dev-2 的裁决，见 report §Review fix）：把一个**普通文件**
+# 当作 dest 的路径分量 —— `mkdir -p` 不能把文件当目录用，必然失败 → return 3。
+# 旧 fixture（"$repo/../nope/x/y"）从未制造"不可写"：那条路径只是尚不存在，mkdir -p
+# 连父目录一起建出来、[ -w ] 随即为真 → rc=0，且 Linux/macOS 上同样必红。
+printf 'iamafile\n' > "$dest/regular_file"
+out=$( cd "$repo" && fa_wip_capture "$dest/regular_file/sub" "cz" 2>/dev/null ); rc=$?
+assert_exit 3 "$rc"
 
 t_summary
