@@ -2,10 +2,24 @@
 # SDD --fullauto: mirror every commit to the configured backup tiers.
 # Installed by sdd-fullauto-prepare. Do NOT edit the installed copy — edit
 # scripts/hooks/post-commit in the sdd-skill repo and re-run prepare.
+#
+# WHY THERE IS A LOG ON DISK: git ignores this hook's exit status (measured:
+# `git commit` returns 0 even when post-commit exits 1), so a failed mirror
+# cannot fail the commit. The only two levers are the warning below and a
+# durable record. The warning alone is not a record: it is printed *above*
+# git's success summary, and when the failure is the pre-push tripwire,
+# `--mirror` re-enters it and the reason is swallowed inside the capture.
+# Measured: a mirror left completely empty — not even the seed commit, because
+# `--mirror` is all-or-nothing — with nothing durable anywhere saying so.
+# Hence <tier>/mirror-errors.log: timestamp, remote, captured stderr, appended.
 set -uo pipefail
 
 lib="__SDD_LIB_DIR__"
-[ -d "$lib" ] || { printf '[sdd-fullauto] post-commit: lib dir missing: %s\n' "$lib" >&2; exit 0; }
+if [ ! -d "$lib" ]; then
+  printf '[sdd-fullauto] post-commit: lib dir missing: %s\n' "$lib" >&2
+  printf '[sdd-fullauto] WARN: this commit is NOT mirrored\n' >&2
+  exit 0
+fi
 # shellcheck source=/dev/null
 . "$lib/common.sh"
 
@@ -16,11 +30,48 @@ if [ -z "$remotes" ]; then
   exit 0
 fi
 
-for r in $remotes; do
-  if git push --quiet --mirror "$r" >/dev/null 2>&1; then
-    fa_log "mirrored -> $r"
-  else
-    fa_warn "mirror push FAILED -> $r"
+# 失败日志落在对应 tier 目录下；tier 目录不可用时退回 .git/ —— 那里的记录一样持久，
+# 而且永远不会被提交或推送出去。两条都拿不到才放弃，并在警告里说明。
+mirror_log() {
+  local r=$1 d
+  case "$r" in
+    backup-t1) d=$(fa_tier1_dir 2>/dev/null) || d="" ;;
+    backup-t2) d=$(fa_tier2_dir 2>/dev/null) || d="" ;;
+    *) d="" ;;
+  esac
+  if [ -n "$d" ] && mkdir -p "$d" 2>/dev/null && [ -w "$d" ]; then
+    printf '%s/mirror-errors.log\n' "${d%/}"
+    return 0
   fi
+  d=$(git rev-parse --absolute-git-dir 2>/dev/null) || return 1
+  [ -n "$d" ] || return 1
+  printf '%s/sdd-fullauto-mirror-errors.log\n' "${d%/}"
+}
+
+for r in $remotes; do
+  err=$(git push --quiet --mirror "$r" 2>&1)
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    fa_log "mirrored -> $r"
+    continue
+  fi
+
+  log=$(mirror_log "$r") || log=""
+  if [ -n "$log" ]; then
+    {
+      printf '[%s] mirror push FAILED (rc=%s) -> %s\n' \
+        "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$rc" "$r"
+      printf '%s\n' "$err"
+      printf -- '--\n'
+    } >> "$log" 2>/dev/null || log=""
+  fi
+
+  if [ -n "$log" ]; then
+    fa_warn "mirror push FAILED -> $r; this commit is NOT mirrored (logged to $log)"
+  else
+    fa_warn "mirror push FAILED -> $r; this commit is NOT mirrored (no writable log location)"
+  fi
+  # 被 --quiet 和 2>&1 吞掉的原因必须还给用户：它自己也印在 git 成功摘要的**上面**。
+  printf '%s\n' "$err" >&2
 done
 exit 0
