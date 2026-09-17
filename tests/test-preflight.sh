@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+# tests/test-preflight.sh — 闸门（sdd-fullauto-preflight）的红/绿用例。
+#
+# 计划给的是节选（十项）。这里把十四项**逐项**覆盖：一条全绿基线 + 每一项各自的
+# "坏掉"状态。每条 FAIL 断言都必须由**该项检查自己**点亮，所以每个用例组用一个
+# 全新夹具：共用夹具会让上一条用例留下的镜子/密钥/脏文件把下一条的断言碰巧点亮
+# （G13：闸门里的空断言比别处更致命 —— 别的检查都以它为准）。
+#
+# 断言用 `<id> ` 带尾空格的形式匹配：check-id 之间有前缀关系
+# （bundle/bundle-fresh、mirror/mirror-synced），不带空格会互相冒充。
+set -uo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=tests/lib.sh
+. "$here/lib.sh"
+# G12：临时目录一次收尾。计划给的测试节选里漏了这一行，其余四个测试文件都有。
+trap fa_cleanup EXIT
+
+PF="$here/../scripts/sdd-fullauto-preflight"
+PREPARE="$here/../scripts/sdd-fullauto-prepare"
+sandbox=$(fa_tmp)
+export SDD_FULLAUTO_TIER1="$sandbox/t1"
+export SDD_FULLAUTO_TIER2="$sandbox/t2"
+mkdir -p "$SDD_FULLAUTO_TIER1"
+
+# 夹具 = 全新仓库 + origin + 一次 prepare（已知良好状态 + prepare 的盘上产物）。
+# prepare 失败（例如另一个 agent 正在改它）时要喊出来：否则整组断言会因为"夹具里
+# 什么都没有"而集体变红，看起来像闸门坏了，而不是像夹具没搭起来。
+prep_repo() {
+  ( cd "$1" && git remote add origin "https://example.invalid/x.git" ) >/dev/null 2>&1
+  if ! ( cd "$1" && bash "$PREPARE" >/dev/null 2>&1 ); then
+    printf 'fixture: prepare FAILED in %s (fixture is not usable)\n' "$1" >&2
+  fi
+}
+# tier2 目录的推导规则与 fa_tier2_dir 相同：<基目录>/<仓库目录名>。
+tier2_of() { printf '%s/%s\n' "${SDD_FULLAUTO_TIER2%/}" "$(basename "$1")"; }
+# 一次 preflight：stdout -> $out，rc -> $rc（与计划里 `out=$( ... ); rc=$?` 同形）。
+run_pf() { out=$( cd "$1" && bash "$PF" 2>/dev/null ); rc=$?; }
+
+repo=$(make_tmp_repo)
+prep_repo "$repo"
+tier2=$(tier2_of "$repo")
+
+t_begin "preflight: prepare 之后全部通过，exit 0"
+run_pf "$repo"
+assert_exit 0 "$rc"
+assert_not_contains "$out" "FAIL "
+
+t_begin "preflight: 输出每行形如 <OK|FAIL> <check-id> <详情>"
+assert_contains "$out" "OK repo "
+assert_contains "$out" "OK drill "
+bad=$(printf '%s\n' "$out" | grep -E '^(OK|FAIL)' | grep -vcE '^(OK|FAIL) [a-z][a-z0-9-]* .+')
+assert_eq "$bad" 0
+
+t_begin "preflight: 十四项检查各恰好一行"
+missing=""
+for id in repo clean-tree tier2 bundle bundle-fresh drill mirror mirror-synced \
+          hook-post-commit hook-pre-push hook-integrity hooks-path secrets origin-locked; do
+  n=$(printf '%s\n' "$out" | grep -cE "^(OK|FAIL) $id ")
+  [ "$n" -eq 1 ] || missing="$missing $id($n)"
+done
+assert_eq "$missing" ""
+
+t_begin "preflight: 工作区脏 -> clean-tree FAIL + exit 9"
+( cd "$repo" && printf 'dirty\n' >> seed.txt ) >/dev/null 2>&1
+run_pf "$repo"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL clean-tree "
+( cd "$repo" && git checkout -- . ) >/dev/null 2>&1
+
+t_begin "preflight: bundle 过期 -> bundle-fresh FAIL + exit 9"
+out=$( cd "$repo" && SDD_FULLAUTO_MAX_AGE=0 bash "$PF" 2>/dev/null ); rc=$?
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL bundle-fresh "
+assert_contains "$out" "OK bundle "   # 只过期这一项；bundle 本身仍在
+
+t_begin "preflight: hook 被篡改 -> hook-integrity FAIL + exit 9"
+cp "$repo/.git/hooks/pre-push" "$sandbox/pre-push.orig"
+printf '#!/bin/sh\nexit 0\n' > "$repo/.git/hooks/pre-push"
+run_pf "$repo"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL hook-integrity "
+# 有 shebang => 本机仍判可执行（实测：Git Bash 的 x 位由内容决定），所以这一条
+# 不该跟着报错 —— hook-pre-push 与 hook-integrity 是两件事。
+assert_contains "$out" "OK hook-pre-push "
+cp "$sandbox/pre-push.orig" "$repo/.git/hooks/pre-push"
+
+t_begin "preflight: hook 无 shebang -> 不可执行 -> hook-pre-push FAIL"
+printf 'exit 0\n' > "$repo/.git/hooks/pre-push"
+run_pf "$repo"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL hook-pre-push "
+cp "$sandbox/pre-push.orig" "$repo/.git/hooks/pre-push"
+
+t_begin "preflight: hook 被删 -> hook-pre-push FAIL + exit 9"
+rm -f "$repo/.git/hooks/pre-push"
+run_pf "$repo"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL hook-pre-push "
+cp "$sandbox/pre-push.orig" "$repo/.git/hooks/pre-push"
+
+t_begin "preflight: post-commit 被删 -> hook-post-commit FAIL + exit 9"
+cp "$repo/.git/hooks/post-commit" "$sandbox/post-commit.orig"
+rm -f "$repo/.git/hooks/post-commit"
+run_pf "$repo"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL hook-post-commit "
+cp "$sandbox/post-commit.orig" "$repo/.git/hooks/post-commit"
+
+t_begin "preflight: hook 复原后回到全绿（证明上两条不是夹具坏了）"
+run_pf "$repo"
+assert_exit 0 "$rc"
+
+t_begin "preflight: core.hooksPath 指向别处 -> hooks-path FAIL + exit 9"
+# 这是"什么都装好了，但一个 hook 也不会跑"的形状：文件都在 .git/hooks 里、内容
+# 与模板一致、可执行 —— 上面三条 hook-* 检查全绿，而 git 根本不会去看那个目录。
+# 本机 core.hooksPath 未设，所以这个状态只能自己造。
+mkdir -p "$sandbox/elsewhere-hooks"
+( cd "$repo" && git config core.hooksPath "$sandbox/elsewhere-hooks" ) >/dev/null 2>&1
+run_pf "$repo"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL hooks-path "
+assert_contains "$out" "OK hook-post-commit "
+assert_contains "$out" "OK hook-pre-push "
+assert_contains "$out" "OK hook-integrity "
+assert_contains "$out" "OK secrets "   # hook 之外的一切照旧全绿
+
+t_begin "preflight: core.hooksPath 指回本仓库 .git/hooks -> hooks-path OK（详情说明已接受）"
+( cd "$repo" && git config core.hooksPath "$repo/.git/hooks" ) >/dev/null 2>&1
+run_pf "$repo"
+assert_exit 0 "$rc"
+assert_contains "$out" "OK hooks-path "
+assert_contains "$out" "accepted"
+( cd "$repo" && git config --unset core.hooksPath ) >/dev/null 2>&1
+
+t_begin "preflight: core.hooksPath 取消后回到全绿"
+run_pf "$repo"
+assert_exit 0 "$rc"
+
+t_begin "preflight: origin push URL 被解开 -> origin-locked FAIL + exit 9"
+( cd "$repo" && git remote set-url --push origin "https://example.invalid/x.git" ) >/dev/null 2>&1
+run_pf "$repo"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL origin-locked "
+( cd "$repo" && git remote set-url --push origin DISABLED ) >/dev/null 2>&1
+
+t_begin "preflight: 没有 origin -> origin-locked 仍 pass，且详情说明原因"
+( cd "$repo" && git remote remove origin ) >/dev/null 2>&1
+run_pf "$repo"
+assert_exit 0 "$rc"
+assert_contains "$out" "OK origin-locked "
+assert_contains "$out" "no origin"
+( cd "$repo" && git remote add origin "https://example.invalid/x.git" \
+  && git remote set-url --push origin DISABLED ) >/dev/null 2>&1
+
+t_begin "preflight: 没有 backup-t[12] remote -> mirror + mirror-synced FAIL + exit 9"
+u1=$( cd "$repo" && git remote get-url backup-t1 2>/dev/null )
+u2=$( cd "$repo" && git remote get-url backup-t2 2>/dev/null )
+( cd "$repo" && git remote remove backup-t1 && git remote remove backup-t2 ) >/dev/null 2>&1
+run_pf "$repo"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL mirror "
+assert_contains "$out" "FAIL mirror-synced "
+( cd "$repo" && git remote add backup-t1 "$u1" && git remote add backup-t2 "$u2" ) >/dev/null 2>&1
+
+t_begin "preflight: tier2 属于别的仓库 -> tier2 FAIL + exit 9"
+cp "$tier2/.repo-root" "$sandbox/repo-root.orig"
+printf '/somewhere/else\n' > "$tier2/.repo-root"
+run_pf "$repo"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL tier2 "
+cp "$sandbox/repo-root.orig" "$tier2/.repo-root"
+
+t_begin "preflight: tier2 缺 .repo-root -> tier2 FAIL"
+rm -f "$tier2/.repo-root"
+run_pf "$repo"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL tier2 "
+cp "$sandbox/repo-root.orig" "$tier2/.repo-root"
+
+# ---- 夹具 1b：mirror 落后 ----
+# 两个提交 + prepare：bundle 与两份镜像都停在 c2，于是"回退一格"才构造得出来，
+# 而且回退后 drill/bundle-fresh 仍然 OK —— FAIL 只能由 mirror-synced 发出。
+repoL=$(make_tmp_repo)
+( cd "$repoL" && printf 'second\n' > second.txt && git add -A && git commit -qm second ) >/dev/null 2>&1
+prep_repo "$repoL"
+
+t_begin "preflight: mirror 落后一格 -> mirror-synced FAIL + exit 9（且指名是哪一份）"
+murl=$( cd "$repoL" && git remote get-url backup-t2 2>/dev/null )
+mref=$( git -C "$murl" symbolic-ref HEAD 2>/dev/null )
+git -C "$murl" update-ref "$mref" "$( cd "$repoL" && git rev-parse HEAD~1 2>/dev/null )" >/dev/null 2>&1
+run_pf "$repoL"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL mirror-synced "
+assert_contains "$out" "backup-t2"   # 详情必须说清落后的是哪一份
+assert_contains "$out" "OK mirror "  # remote 还在，只是落后
+assert_contains "$out" "OK drill "   # 落后与"备份不可恢复"是两件事
+git -C "$murl" update-ref "$mref" "$( cd "$repoL" && git rev-parse HEAD 2>/dev/null )" >/dev/null 2>&1
+
+t_begin "preflight: 镜像补齐后回到全绿（证明上面那条 FAIL 是落后触发的）"
+run_pf "$repoL"
+assert_exit 0 "$rc"
+
+# ---- 夹具 2：密钥 ----
+repo2=$(make_tmp_repo)
+prep_repo "$repo2"
+t2b=$(tier2_of "$repo2")
+
+t_begin "preflight: 密钥进入已跟踪文件 -> secrets FAIL + exit 9"
+FAKE_SK="sk-$(printf 'a%.0s' {1..24})"
+( cd "$repo2" && printf 'k = %s\n' "$FAKE_SK" > leak.txt && git add leak.txt && git commit -qm leak ) >/dev/null 2>&1
+run_pf "$repo2"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL secrets "
+assert_contains "$out" "OK clean-tree "   # 已提交，不是脏工作区导致的
+
+t_begin "preflight: tier2 里的 bundle 被清空 -> bundle/bundle-fresh/drill 全 FAIL + exit 9"
+rm -f "$t2b"/*.bundle 2>/dev/null
+run_pf "$repo2"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL bundle "
+assert_contains "$out" "FAIL bundle-fresh "
+assert_contains "$out" "FAIL drill "
+
+# ---- 夹具 3：drill（唯一真校验）----
+repo3=$(make_tmp_repo)
+prep_repo "$repo3"
+t2c=$(tier2_of "$repo3")
+
+t_begin "preflight: bundle 被截断 -> drill FAIL，而 bundle/bundle-fresh 仍 OK"
+b3=$( ls "$t2c"/*.bundle 2>/dev/null | head -n 1 )
+# 夹具里没有 bundle 时**不要**照样重定向（对空路径重定向会在当前目录造出一个
+# 叫 .trunc 的野文件，污染的是仓库本身），如实报出来即可。
+if [ -z "$b3" ]; then
+  t_fail "fixture produced no bundle to truncate: $t2c"
+else
+  head -c 100 "$b3" > "$b3.trunc" && mv "$b3.trunc" "$b3"
+fi
+run_pf "$repo3"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL drill "
+assert_contains "$out" "OK bundle "        # 文件还在、还新鲜
+assert_contains "$out" "OK bundle-fresh "
+# `git bundle verify` 对截断包返回 0（实测 N-1），drill 是唯一能发现它的检查。
+
+# ---- 夹具 4：库路径含 & ----
+# prepare 的渲染只做前缀剥离 + 拼接，绝不用替换串；preflight 若改用 sed 或
+# ${var//pat/repl}，`&` 会被解释成"整个匹配"（实测：路径变成 /x/has__SDD_LIB_DIR__dir），
+# 于是 hook-integrity 在含 & 的路径上假 FAIL。这条用例把 `&` 真的放进库路径。
+amp="$sandbox/amp&dir"
+mkdir -p "$amp"
+cp -r "$here/../scripts" "$amp/scripts"
+repo4=$(make_tmp_repo)
+( cd "$repo4" && git remote add origin "https://example.invalid/x.git" ) >/dev/null 2>&1
+( cd "$repo4" && bash "$amp/scripts/sdd-fullauto-prepare" >/dev/null 2>&1 )
+
+t_begin "preflight: 库路径含 & -> hook-integrity 仍 OK（渲染不走替换串）"
+assert_contains "$(cat "$repo4/.git/hooks/pre-push")" "amp&dir"   # 夹具真的含 &
+out=$( cd "$repo4" && bash "$amp/scripts/sdd-fullauto-preflight" 2>/dev/null ); rc=$?
+assert_exit 0 "$rc"
+assert_contains "$out" "OK hook-integrity "
+
+# ---- repo / CLI ----
+t_begin "preflight: 非 git 目录 exit 9 且有 FAIL repo"
+nogit=$(fa_tmp)
+out=$( cd "$nogit" && bash "$PF" 2>/dev/null ); rc=$?
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL repo "
+
+t_begin "preflight: --repo 指向不存在的目录 exit 9 且有 FAIL repo"
+out=$( cd "$sandbox" && bash "$PF" --repo "$sandbox/does-not-exist" 2>/dev/null ); rc=$?
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL repo "
+
+t_begin "preflight: 任意 cwd + --repo 指向仓库 -> exit 0"
+out=$( cd "$sandbox" && bash "$PF" --repo "$repo" 2>/dev/null ); rc=$?
+assert_exit 0 "$rc"
+
+t_begin "preflight: 未知参数 -> exit 2（用法错）"
+out=$( bash "$PF" --bogus 2>/dev/null ); rc=$?
+assert_exit 2 "$rc"
+
+t_begin "preflight: --help -> exit 0"
+out=$( bash "$PF" --help 2>/dev/null ); rc=$?
+assert_exit 0 "$rc"
+
+t_summary

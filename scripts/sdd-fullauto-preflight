@@ -1,0 +1,268 @@
+#!/usr/bin/env bash
+# SDD --fullauto gate. Run AFTER prepare and BEFORE starting the session.
+#
+# This deliberately re-derives every fact from disk instead of reading
+# prepare's checklist. A gate that trusts the thing it is gating is not a gate:
+# if prepare got something wrong at the time (or was broken afterwards), a
+# checklist-reading preflight would copy that mistake and then bless it.
+#
+# Usage: sdd-fullauto-preflight [--repo DIR]
+# Exit:  0 all checks passed / 9 one or more FAIL / 2 usage
+set -uo pipefail
+
+here=$( cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P )
+# shellcheck source=./sdd-fullauto-lib/common.sh
+. "$here/sdd-fullauto-lib/common.sh"
+# shellcheck source=./sdd-fullauto-lib/backup.sh
+. "$here/sdd-fullauto-lib/backup.sh"
+# shellcheck source=./sdd-fullauto-lib/secretscan.sh
+. "$here/sdd-fullauto-lib/secretscan.sh"
+
+max_age=${SDD_FULLAUTO_MAX_AGE:-3600}
+fails=0
+tmpf=""
+trap '[ -n "$tmpf" ] && rm -f "$tmpf"' EXIT
+
+# §2.4 的输出契约是 `<OK|FAIL> <check-id> <详情>`，**单空格**分隔。
+# 计划骨架里写的是 `printf 'OK   %s %s\n'`（三空格对齐）—— 它与契约、以及计划自己
+# 的用例 `assert_contains "$out" "OK repo"` 都不相容（三空格时子串 "OK repo" 不存在）。
+# 闸门是别的检查的判据，它自己的输出先得能被断言：以**契约**为准，单空格。
+pass() { printf 'OK %s %s\n' "$1" "$2"; }
+fail() { printf 'FAIL %s %s\n' "$1" "$2"; fails=$((fails + 1)); }
+
+# SDD_FULLAUTO_MAX_AGE 是机械判据的一半。非数字时明确按用法错误退出，而不是让
+# `[ "$age" -lt abc ]` 打一句 bash 诊断后静静落进 FAIL 分支 —— 那会让"阈值配错了"
+# 看起来像"备份过期了"。
+case "$max_age" in
+  *[!0-9]*)
+    printf 'usage: SDD_FULLAUTO_MAX_AGE must be a whole number of seconds, got: %s\n' "$max_age" >&2
+    exit 2
+    ;;
+esac
+
+repo_arg=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --repo) [ $# -ge 2 ] || { printf 'usage: sdd-fullauto-preflight [--repo DIR]\n' >&2; exit 2; }; repo_arg=$2; shift 2 ;;
+    -h|--help) printf 'usage: sdd-fullauto-preflight [--repo DIR]\n'; exit 0 ;;
+    *) printf 'usage: sdd-fullauto-preflight [--repo DIR]\n' >&2; exit 2 ;;
+  esac
+done
+[ -n "$repo_arg" ] && { cd "$repo_arg" || { printf 'FAIL repo no such dir\n'; exit 9; }; }
+
+root=$(fa_repo_root 2>/dev/null)
+if [ -z "$root" ]; then
+  fail repo "not inside a git repository"
+  printf '\npreflight FAILED: %s check(s)\n' "$fails"
+  exit 9
+fi
+pass repo "$root"
+
+name=$(fa_repo_name)
+tier2=$(fa_tier2_dir)
+
+# --- clean-tree ---
+# 未提交的改动没有备份语义（bundle 只装已提交的历史），而且会掩盖 secretscan 的
+# 缺口：扫描器扫的是**工作区里的已跟踪文件**，脏树意味着"此刻的磁盘内容"与
+# "将要被推送的内容"不是一回事。
+dirty=$(git status --porcelain 2>/dev/null)
+if [ -z "$dirty" ]; then pass clean-tree "working tree clean"
+else fail clean-tree "uncommitted changes present"; fi
+
+# --- tier2 ---
+# 只认 .repo-root 的**内容**，不认目录存在与否：同名仓库互相覆盖备份是静默的，
+# 而静默的错误备份比没有备份更危险。
+if [ -f "$tier2/.repo-root" ] && [ "$(cat "$tier2/.repo-root" 2>/dev/null)" = "$root" ]; then
+  pass tier2 "$tier2"
+else
+  fail tier2 "missing or owned by another repo: $tier2"
+fi
+
+# --- bundle / bundle-fresh / drill ---
+bundle=$(fa_backup_latest "$tier2" 2>/dev/null)
+if [ -n "$bundle" ]; then
+  pass bundle "$bundle"
+  age=$(fa_backup_age "$tier2" 2>/dev/null)
+  if [ -n "$age" ] && [ "$age" -lt "$max_age" ]; then
+    pass bundle-fresh "age=${age}s < ${max_age}s"
+  else
+    fail bundle-fresh "age=${age:-unknown}s >= ${max_age}s"
+  fi
+  # drill 的期望值是**仓库当前的 HEAD**：备份必须覆盖"你即将把会话交给它的那个状态"。
+  # 只证明"包里那个旧提交能恢复"是不够的 —— 那正好会在"prepare 之后又提交了东西"时
+  # 报平安，而那份活儿并不在包里。所以树一动，drill 就该红，而不是等 bundle-fresh 过期。
+  head_sha=$(git rev-parse HEAD 2>/dev/null)
+  if fa_backup_drill "$bundle" "$tier2/pf-drill" "$head_sha" >/dev/null 2>&1; then
+    pass drill "clone + fsck + HEAD match"
+  else
+    fail drill "restore drill FAILED — backup is not trustworthy"
+  fi
+else
+  fail bundle "no bundle found in $tier2"
+  fail bundle-fresh "no bundle"
+  fail drill "no bundle"
+fi
+
+# --- mirror / mirror-synced ---
+# 两份镜像都算数：tier1 在位时 `git remote` 的第一个是 backup-t1，只查"第一个"
+# 会静默丢掉 backup-t2 那一份 —— 计划自己的用例正是让 backup-t2 落后。
+# 这里不遍历 `git remote` 的输出（那是 git 交给我们的字节，含通配符时会被路径展开
+# 吃掉），而是拿固定名字去精确比对。
+remote_list=$(git remote 2>/dev/null)
+mirrors=""
+for r in backup-t1 backup-t2; do
+  if printf '%s\n' "$remote_list" | grep -qxF "$r"; then
+    mirrors="$mirrors $r"
+  fi
+done
+if [ -z "$mirrors" ]; then
+  fail mirror "no backup-t1/backup-t2 remote: commits would not be mirrored"
+else
+  pass mirror "${mirrors# }"
+fi
+
+# mirror-synced 比的是"当前分支的 ref 在镜像里指向哪个提交"，不是镜像自己的 HEAD。
+# 实测：镜像由 prepare 里的 `git init --bare` 建出，其 HEAD 指向 refs/heads/master；
+# 仓库在别的默认分支（本机全局 init.defaultBranch=master，用户仓库却可能是 main）时
+# `git -C "$mirror" rev-parse HEAD` **不报错，直接打印字符串 "HEAD"**（rc=0），
+# 于是"镜像其实是同步的"会被判成落后。按 ref 名比就与镜像 HEAD 无关。
+# 两份镜像逐个查：任一份落后就是落后。
+branch_ref=$(git symbolic-ref --quiet HEAD 2>/dev/null)
+local_sha=$(git rev-parse HEAD 2>/dev/null)
+if [ -z "$mirrors" ]; then
+  fail mirror-synced "no mirror to compare against"
+elif [ -z "$branch_ref" ] || [ -z "$local_sha" ]; then
+  # 分离头指针：这个提交不在任何 refs/heads 下，`--mirror` 推不走它，
+  # 也就没有"镜像是否跟上了"可言。当作不通过而不是当作通过。
+  fail mirror-synced "cannot resolve a local branch ref to compare (detached HEAD?)"
+else
+  lagging=""
+  for r in $mirrors; do
+    url=$(git remote get-url "$r" 2>/dev/null)
+    msha=""
+    [ -n "$url" ] && msha=$(git -C "$url" rev-parse --verify --quiet "$branch_ref" 2>/dev/null)
+    [ "$msha" = "$local_sha" ] || lagging="$lagging $r=${msha:-missing}"
+  done
+  if [ -z "$lagging" ]; then
+    pass mirror-synced "${mirrors# } $branch_ref=$local_sha"
+  else
+    fail mirror-synced "out of sync:$lagging (local $branch_ref=$local_sha)"
+  fi
+fi
+
+# --- hook-post-commit / hook-pre-push ---
+hook_dir="$root/.git/hooks"
+for h in post-commit pre-push; do
+  if [ -f "$hook_dir/$h" ] && [ -x "$hook_dir/$h" ]; then
+    pass "hook-$h" "installed and executable"
+  else
+    fail "hook-$h" "missing or not executable: $hook_dir/$h"
+  fi
+done
+
+# --- hook-integrity ---
+# 已安装的 hook 必须与"现在渲染出来的模板"逐字节一致：这是唯一能发现 hook 被
+# 篡改（包括 AI 自己顺手改掉）的检查 —— 篡改过的 hook 照样可执行、照样存在。
+#
+# 渲染必须与 prepare 装 hook 时用的渲染**逐字节一致**，所以这里是 prepare 里
+# render_hook 的同一份算法。为什么不走 sed：`&` 在 sed 的**替换串**里等于"整个匹配"
+# （实测：路径 /x/amp&dir 渲染成 /x/amp__SDD_LIB_DIR__dir —— 占位符被塞了回去，
+# 指向一个不存在的目录），而本检查会把这**次渲染自己的错误**报成"hook 被篡改"。
+# 只做前缀剥离 + 拼接：元字符只允许出现在模式侧，结果侧没有任何解释通道。
+# 改这个函数之前先看 scripts/sdd-fullauto-prepare 里的同名函数，两者必须同步。
+render_hook() {
+  local tpl=$1 libdir=$2 line rest out
+  [ -r "$tpl" ] || return 1
+  # 末行无换行也要处理：read 在 EOF 且无分隔符时返回非零，`|| [ -n "$line" ]` 接住它。
+  while IFS= read -r line || [ -n "$line" ]; do
+    rest=$line
+    out=""
+    while case "$rest" in *__SDD_LIB_DIR__*) true ;; *) false ;; esac; do
+      out="$out${rest%%__SDD_LIB_DIR__*}$libdir"
+      rest=${rest#*__SDD_LIB_DIR__}
+    done
+    printf '%s\n' "$out$rest"
+  done < "$tpl" || return 1
+}
+integrity=""
+for h in post-commit pre-push; do
+  tpl="$here/hooks/$h"
+  inst="$hook_dir/$h"
+  if [ ! -f "$tpl" ]; then integrity="$integrity $h(template-missing)"; continue; fi
+  if [ ! -f "$inst" ]; then integrity="$integrity $h(not-installed)"; continue; fi
+  if [ -z "$tmpf" ]; then
+    tmpf=$(mktemp) || { integrity="$integrity $h(no-temp-file)"; continue; }
+  fi
+  if ! render_hook "$tpl" "$here/sdd-fullauto-lib" > "$tmpf"; then
+    integrity="$integrity $h(render-failed)"; continue
+  fi
+  diff -q "$tmpf" "$inst" >/dev/null 2>&1
+  diff_rc=$?
+  case "$diff_rc" in
+    0) ;;
+    1) integrity="$integrity $h(MODIFIED)" ;;
+    *) integrity="$integrity $h(cannot-compare rc=$diff_rc)" ;;
+  esac
+done
+if [ -z "$integrity" ]; then
+  # 措辞只声明"那两个**文件**与模板一致"，不声明"hook 是活的"：core.hooksPath
+  # 一旦被设成别处，git 完全不看 .git/hooks —— 文件再正确也不会跑。该判据由下面
+  # 的 hooks-path 独立负责，这里的详情不能替它打包票。
+  pass hook-integrity ".git/hooks/post-commit,.git/hooks/pre-push match the shipped templates"
+else
+  fail hook-integrity "installed hook differs from the shipped template:$integrity"
+fi
+
+# --- hooks-path ---
+# git 一旦有 core.hooksPath，就**完全不看** .git/hooks：装在里面的两个 hook 会集体
+# 失效（不镜像、不扫密钥），而上面三条 hook-* 检查照样全绿 —— 文件确实在、确实与模板
+# 一致、确实可执行。这正是本项目反复出现的失败形状：全绿，但什么都没在跑。
+# 所以这里独立问 git 配置本身。
+hp=$(git config --get core.hooksPath 2>/dev/null); hp_rc=$?
+if [ "$hp_rc" -ne 0 ] || [ -z "$hp" ]; then
+  pass hooks-path "core.hooksPath is unset — .git/hooks is in force"
+else
+  # 两侧都归一化后再比：本机 MSYS 会把传给原生 git 的 POSIX 路径翻成 C:/...，
+  # 配置里存的是哪一种写法取决于谁写的它，字符串直接比会假红（实测 remote URL 同此）。
+  # 归一化从仓库根起算，相对路径（.husky 这类）才和 git 的解析口径一致。
+  hp_norm=""
+  [ -d "$hp" ] && hp_norm=$( cd "$root" && cd "$hp" && pwd -P 2>/dev/null )
+  default_norm=""
+  [ -d "$root/.git/hooks" ] && default_norm=$( cd "$root/.git/hooks" && pwd -P 2>/dev/null )
+  if [ -n "$hp_norm" ] && [ "$hp_norm" = "$default_norm" ]; then
+    pass hooks-path "core.hooksPath=$hp resolves to this repo's .git/hooks — accepted"
+  else
+    fail hooks-path "core.hooksPath=$hp is not this repo's .git/hooks — the installed hooks are INERT"
+  fi
+fi
+
+# --- secrets ---
+# 0 干净 / 8 命中 / 1 扫描没跑完。**1 也算 FAIL**：一个跑不完的扫描报"干净"正是
+# 这个项目存在的理由（失败关闭）。
+scan_out=$(fa_secret_scan_tracked 2>/dev/null); scan_rc=$?
+case "$scan_rc" in
+  0) pass secrets "no credential pattern in tracked files" ;;
+  8) fail secrets "possible credential in a tracked file: ${scan_out%%$'\n'*}" ;;
+  *) fail secrets "the secret scan did not complete (rc=$scan_rc); refusing to call it clean" ;;
+esac
+
+# --- origin-locked ---
+# origin 不存在 = 没有上游 = 没有可污染的东西，记 pass —— 但**必须在详情里说清**，
+# 否则用户会以为这一项漏检了。
+origin_push=$(git remote get-url --push origin 2>/dev/null)
+origin_rc=$?
+if [ "$origin_rc" -ne 0 ]; then
+  pass origin-locked "no origin remote (nothing to pollute)"
+elif [ "$origin_push" = "DISABLED" ]; then
+  pass origin-locked "origin push URL is DISABLED"
+else
+  fail origin-locked "origin push URL is live: $origin_push"
+fi
+
+printf '\n'
+if [ "$fails" -eq 0 ]; then
+  printf 'preflight PASSED — safe to run --fullauto\n'
+  exit 0
+fi
+printf 'preflight FAILED: %s check(s). Fix them, then re-run. Do NOT start --fullauto.\n' "$fails"
+exit 9

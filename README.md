@@ -48,7 +48,7 @@ prepare（会话前，人跑）→ preflight（会话前，AI 跑）→ [无人�
 | preflight | `bash scripts/sdd-fullauto-preflight [--repo DIR]` | 0 全过；9 任一 FAIL → **拒绝开工**；2 用法 |
 | audit | `bash scripts/sdd-fullauto-audit <base_sha> [--repo DIR] [--tasks N]` | 0 全绿（`base_sha` = 会话开始前的 HEAD）；10 有 FAIL；2 用法 |
 
-三条闸都会打印 `<OK|FAIL> <check-id> <详情>` 单行清单：preflight 13 项、audit 8 项。**audit 在读晨报之前跑**——晨报是 AI 的自述，脚本才是证据；两者矛盾时信脚本。
+preflight 与 audit 逐项打印 `<OK|FAIL> <check-id> <详情>` 单行清单（preflight 13 项、audit 8 项）；prepare 收尾打印 `LABEL/TIER1/TIER2/BUNDLE_T2/WIP_PATCH/REMOTES` 清单，供人对照——**preflight 不读它**，每一项都重新从磁盘推导。**audit 在读晨报之前跑**——晨报是 AI 的自述，脚本才是证据；两者矛盾时信脚本。
 
 **依赖**：纯 bash + git（grep/tar/stat 等 POSIX 工具）。**不需要 Python，也不需要 jq**，无第三方依赖。
 
