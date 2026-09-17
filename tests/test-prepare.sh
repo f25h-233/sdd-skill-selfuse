@@ -172,7 +172,9 @@ name2=$(basename "$repo2")
 ( cd "$repo2" && git remote add origin "$ORIGIN_URL" ) >/dev/null 2>&1
 mkdir -p "$SDD_FULLAUTO_TIER2/$name2"
 : > "$SDD_FULLAUTO_TIER2/$name2/drill"      # 用普通文件占住 drill 目录 → drill 内 mkdir -p 失败 → 6
-out=$( cd "$repo2" && bash "$PREPARE" 2>/dev/null ); rc=$?
+# 这里**必须连 stderr 一起收**：清单走 fa_log（stderr），只收 stdout 的话
+# `assert_not_contains "$out" "prepare OK"` 恒真 —— 那种空断言比没有断言更糟。
+out=$( cd "$repo2" && bash "$PREPARE" 2>&1 ); rc=$?
 assert_exit 6 "$rc"
 assert_not_contains "$out" "prepare OK"
 assert_no_file "$repo2/.git/hooks/post-commit"
@@ -189,6 +191,7 @@ if [ -z "$restore_cmd" ]; then
   t_fail "prepare did not print a restore command on stderr"
 else
   ( cd "$repo" && eval "$restore_cmd" ) >/dev/null 2>&1; rc=$?
+  assert_exit 0 "$rc"
   assert_eq "$(git -C "$repo" remote get-url --push origin 2>/dev/null)" "$ORIGIN_URL"
 fi
 
