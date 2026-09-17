@@ -135,6 +135,52 @@ assert_contains "$out" "accepted"
 t_begin "preflight: core.hooksPath 取消后回到全绿"
 run_pf "$repo"
 assert_exit 0 "$rc"
+# assert_exit 失败时只印一个数字（"expected exit 0, got 9"），看不出**哪一项**红了 ——
+# 这条控制断言把整个输出带进失败消息里，代价是 0 次额外 preflight 运行。
+assert_not_contains "$out" "FAIL "
+
+t_begin "preflight: core.hooksPath 设成**空串** -> hooks-path FAIL + exit 9（空 ≠ unset）"
+# `git config core.hooksPath ''` 之后 git 认为这个键**设置了**，于是整个
+# $GIT_DIR/hooks 被忽略：实测 probe post-commit 在空串下一次也没跑，同一份
+# 仓库 --unset 之后立刻就跑。空串正是"重置"这个键时最常见的落点，而旧版本
+# （`[ -z "$hp" ]` 当作 unset）会在这里全绿放行，还印一句"is unset"的假话。
+( cd "$repo" && git config core.hooksPath '' ) >/dev/null 2>&1
+run_pf "$repo"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL hooks-path "
+assert_contains "$out" "EMPTY"                          # 详情如实说找到了什么
+assert_not_contains "$out" "core.hooksPath is unset"    # 值在，就不能说 unset
+assert_contains "$out" "OK hook-post-commit "           # 三条 hook-* 照样全绿：文件没动过
+assert_contains "$out" "OK hook-integrity "
+( cd "$repo" && git config --unset core.hooksPath ) >/dev/null 2>&1
+
+t_begin "preflight: core.hooksPath 指向不存在的路径 -> hooks-path FAIL + exit 9"
+( cd "$repo" && git config core.hooksPath "$sandbox/no-such-hooks-dir" ) >/dev/null 2>&1
+run_pf "$repo"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL hooks-path "
+assert_contains "$out" "does not resolve"
+( cd "$repo" && git config --unset core.hooksPath ) >/dev/null 2>&1
+run_pf "$repo"
+assert_exit 0 "$rc"
+
+t_begin "preflight: core.hooksPath 是空白串 -> hooks-path FAIL（不当作 unset）"
+( cd "$repo" && git config core.hooksPath ' ' ) >/dev/null 2>&1
+run_pf "$repo"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL hooks-path "
+( cd "$repo" && git config --unset core.hooksPath ) >/dev/null 2>&1
+
+t_begin "preflight: core.hooksPath 用相对路径写回自家 .git/hooks -> OK（按仓库根解析）"
+# git 把相对值按工作区根解析（实测 post-commit 照跑），归一化必须同口径，
+# 否则 `.git/hooks` 这种写法会被字符串比较判成"别处"——假红。
+( cd "$repo" && git config core.hooksPath '.git/hooks' ) >/dev/null 2>&1
+run_pf "$repo"
+assert_exit 0 "$rc"
+assert_contains "$out" "OK hooks-path "
+( cd "$repo" && git config --unset core.hooksPath ) >/dev/null 2>&1
+run_pf "$repo"
+assert_exit 0 "$rc"
 
 t_begin "preflight: origin push URL 被解开 -> origin-locked FAIL + exit 9"
 ( cd "$repo" && git remote set-url --push origin "https://example.invalid/x.git" ) >/dev/null 2>&1
@@ -200,6 +246,74 @@ t_begin "preflight: 镜像补齐后回到全绿（证明上面那条 FAIL 是落
 run_pf "$repoL"
 assert_exit 0 "$rc"
 
+# ---- tier1（离盘 tier）的"不在"不是缺陷 ----
+# 移动盘没插是常态。prepare 在同一个状态下只 warn 并 exit 0；闸门若对**同一份
+# 磁盘**给出相反判决，拔盘就等于每轮会话都开不起来。判据分三档：
+# 基目录不在 -> backup-t1 缺失/落后都是预期；基目录在 -> 缺/落后都是真失败。
+t_begin "preflight: 盘被拔掉（tier1 基目录消失，backup-t1 remote 还在）-> 仍全绿"
+# 这正是审查里的 I1 场景：remote 留着、指向一个已经不存在的目录。
+# 旧版本会印 `FAIL mirror-synced out of sync: backup-t1=missing` —— 把一个
+# 不存在的目标说成"落后"。
+offdrive="$sandbox/no-such-drive"
+out=$( cd "$repoL" && SDD_FULLAUTO_TIER1="$offdrive" bash "$PF" 2>/dev/null ); rc=$?
+assert_exit 0 "$rc"
+assert_contains "$out" "OK mirror "          # remote 还在，不算"没有镜像"
+assert_contains "$out" "tier1 base absent"   # 详情里要说出来：它被考虑过
+assert_contains "$out" "OK mirror-synced "
+
+t_begin "preflight: tier1 在位而 backup-t1 镜像落后 -> mirror-synced FAIL（指名 backup-t1）"
+o1=$( cd "$repoL" && git remote get-url backup-t1 2>/dev/null )
+r1=$( git -C "$o1" symbolic-ref HEAD 2>/dev/null )
+git -C "$o1" update-ref "$r1" "$( cd "$repoL" && git rev-parse HEAD~1 2>/dev/null )" >/dev/null 2>&1
+run_pf "$repoL"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL mirror-synced "
+assert_contains "$out" "backup-t1"      # 详情必须说清落后的是 tier1 那一份
+assert_contains "$out" "OK mirror "     # remote 还在，只是落后
+git -C "$o1" update-ref "$r1" "$( cd "$repoL" && git rev-parse HEAD 2>/dev/null )" >/dev/null 2>&1
+run_pf "$repoL"
+assert_exit 0 "$rc"                     # 补回去就绿：上面那条是落后触发的
+
+t_begin "preflight: tier1 在位而 backup-t1 remote 缺失 -> mirror FAIL + exit 9"
+uU1=$( cd "$repoL" && git remote get-url backup-t1 2>/dev/null )
+( cd "$repoL" && git remote remove backup-t1 ) >/dev/null 2>&1
+run_pf "$repoL"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL mirror "
+assert_contains "$out" "backup-t1"       # 缺的是哪一份要点名
+assert_contains "$out" "OK mirror-synced "  # 剩下的那份没被漏掉：缺失 ≠ 落后
+( cd "$repoL" && git remote add backup-t1 "$uU1" ) >/dev/null 2>&1
+run_pf "$repoL"
+assert_exit 0 "$rc"
+
+t_begin "preflight: pushInsteadOf 把 push 重定向 -> mirror-synced 查的是 push 目的地"
+# 镜像的用途是**接住 push**。`url.<base>.pushInsteadOf` 会把 push 送到别处，
+# 这时读 fetch URL 就是在检一个根本收不到提交的目录 —— 与 hooks-path 同一类：
+# 判据必须问"实际生效的是哪一个"。这里把 push 重定向到一个空的 bare 目录：
+# 真镜像仍然同步、push 目的地没有 ref，只有读 push URL 才会红。
+uU2=$( cd "$repoL" && git config --get remote.backup-t2.url 2>/dev/null )
+git init --quiet --bare "$sandbox/decoy.git" >/dev/null 2>&1
+( cd "$repoL" && git config "url.$sandbox/decoy.git.pushInsteadOf" "$uU2" ) >/dev/null 2>&1
+# 夹具自检：重定向真的生效了才谈得上测它（否则这条用例会静默变成空断言）
+assert_contains "$( cd "$repoL" && git remote get-url --push backup-t2 2>/dev/null )" "decoy.git"
+run_pf "$repoL"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL mirror-synced "
+assert_contains "$out" "backup-t2"
+( cd "$repoL" && git config --unset "url.$sandbox/decoy.git.pushInsteadOf" ) >/dev/null 2>&1
+run_pf "$repoL"
+assert_exit 0 "$rc"
+
+# ---- 夹具 1c：从没插过盘（prepare 时 tier1 基目录就不存在）----
+repoT=$(make_tmp_repo)
+( cd "$repoT" && SDD_FULLAUTO_TIER1="$offdrive" bash "$PREPARE" >/dev/null 2>&1 )
+t_begin "preflight: 一直没有 tier1（只 prepare 出 backup-t2）-> 全绿且详情说明原因"
+out=$( cd "$repoT" && SDD_FULLAUTO_TIER1="$offdrive" bash "$PF" 2>/dev/null ); rc=$?
+assert_exit 0 "$rc"
+assert_contains "$out" "OK mirror backup-t2 "
+assert_contains "$out" "tier1 base absent"
+assert_contains "$out" "OK mirror-synced backup-t2 "
+
 # ---- 夹具 2：密钥 ----
 repo2=$(make_tmp_repo)
 prep_repo "$repo2"
@@ -258,6 +372,56 @@ assert_contains "$(cat "$repo4/.git/hooks/pre-push")" "amp&dir"   # 夹具真的
 out=$( cd "$repo4" && bash "$amp/scripts/sdd-fullauto-preflight" 2>/dev/null ); rc=$?
 assert_exit 0 "$rc"
 assert_contains "$out" "OK hook-integrity "
+
+# ---- 夹具 5：clean-tree 的三只"手" ----
+# 这一项是"树脏不脏"的唯一判据，而它自己的失败形态恰是"读不懂就报干净"。
+# 三只手里，退出码（G4）来自 git 本身，另两只都是用户可设的 ambient config：
+#   * status.showUntrackedFiles=no —— 未跟踪文件对 --porcelain 隐形；
+#   * submodule.<name>.ignore=all —— 脏的 submodule 完全不出现。
+# 两个都用**显式命令行参数**按住（-uall / --ignore-submodules=none），
+# 不再从用户配置里继承。
+repoC=$(make_tmp_repo)
+prep_repo "$repoC"
+
+t_begin "preflight: status.showUntrackedFiles=no 藏不住未跟踪文件 -> clean-tree FAIL"
+( cd "$repoC" && git config status.showUntrackedFiles no ) >/dev/null 2>&1
+( cd "$repoC" && printf 'untracked\n' > NEW.txt ) >/dev/null 2>&1
+run_pf "$repoC"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL clean-tree "
+# 控制：文件删掉、配置**留着** -> 回到全绿。证明上面那条 FAIL 是那个文件触发的，
+# 不是"看见这个配置就红"。
+( cd "$repoC" && rm -f NEW.txt ) >/dev/null 2>&1
+run_pf "$repoC"
+assert_exit 0 "$rc"
+assert_contains "$out" "OK clean-tree "
+( cd "$repoC" && git config --unset status.showUntrackedFiles ) >/dev/null 2>&1
+
+t_begin "preflight: 损坏的 .git/index -> clean-tree FAIL 且露出 git 的诊断，不是 OK"
+( cd "$repoC" && printf 'dirty\n' >> seed.txt ) >/dev/null 2>&1
+( cd "$repoC" && printf 'garbage' > .git/index ) >/dev/null 2>&1
+run_pf "$repoC"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL clean-tree "
+assert_contains "$out" "git status failed"   # 报的是"读不懂"，不是"干净"
+assert_contains "$out" "index"               # 那句诊断来自 git 自己
+assert_not_contains "$out" "OK clean-tree"
+
+# 夹具 5b：脏 submodule + submodule.<name>.ignore=all
+repoS=$(make_tmp_repo)
+innerS=$(make_tmp_repo)
+( cd "$repoS" && git -c protocol.file.allow=always submodule add -q "$innerS" sub \
+  && git commit -qm addsub ) >/dev/null 2>&1
+prep_repo "$repoS"
+t_begin "preflight: submodule.<name>.ignore=all 藏不住脏 submodule -> clean-tree FAIL"
+( cd "$repoS" && git config submodule.sub.ignore all ) >/dev/null 2>&1
+run_pf "$repoS"
+assert_exit 0 "$rc"                          # 控制：submodule 干净时全绿，配置本身无害
+assert_contains "$out" "OK clean-tree "
+( cd "$repoS" && printf 'dirty-in-sub\n' > sub/dirty.txt ) >/dev/null 2>&1
+run_pf "$repoS"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL clean-tree "
 
 # ---- repo / CLI ----
 t_begin "preflight: 非 git 目录 exit 9 且有 FAIL repo"
