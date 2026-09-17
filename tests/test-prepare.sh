@@ -24,6 +24,18 @@ name=$(basename "$repo")
 ORIGIN_URL="https://example.invalid/upstream/sdd-prepare-test.git"
 ( cd "$repo" && git remote add origin "$ORIGIN_URL" ) >/dev/null 2>&1
 
+# PATH 上放一个 git 壳：命中 $2 的调用按 $3 退出，其余原样转给真 git。
+# 用来注入"某一次 git 写操作失败/静默无效"这类**真实故障**，而不是等它们自然发生。
+# `command -v git` 必须在改 PATH 之前取 —— 取到壳自己就成了死循环。
+make_git_shim() {
+  local dir=$1 pat=$2 code=$3 real_git
+  real_git=$(command -v git)
+  mkdir -p "$dir"
+  printf '#!/usr/bin/env bash\ncase "$*" in %s) exit %s ;; esac\nexec %q "$@"\n' \
+    "$pat" "$code" "$real_git" > "$dir/git"
+  chmod +x "$dir/git"
+}
+
 # ---------- 基本路径 ----------
 t_begin "prepare: 无 --repo 时在 cwd 的仓库上工作，exit 0"
 out=$( cd "$repo" && bash "$PREPARE" 2>/dev/null ); rc=$?
@@ -155,18 +167,34 @@ t_begin "prepare: fetch URL 不受影响（只锁 push，不锁 fetch）"
 assert_eq "$(git -C "$repo" remote get-url origin 2>/dev/null)" "$ORIGIN_URL"
 
 t_begin "prepare: origin 锁定写不进去时 exit 1、不印 OK、不留'锁过了'的假档案"
-# 注入的是**真实故障**：git 写 config 之前要拿 .git/config.lock，先占住它。实测
-# `git remote set-url --push origin DISABLED` → rc=128，push URL 原样不动。
-# （另一条直觉路走不通：本机 NTFS 上把 .git/config 设成只读，set-url 仍然 rc=0。）
-# 判据：上游推不动了才算数，所以"锁失败还印 OK"是绝不能有的失效形态。
+# 注入的是**真实故障**：git 写 config 之前要拿 .git/config.lock，占住它 set-url 就是
+# rc=128、push URL 原样不动。（另一条直觉路走不通：本机 NTFS 上把 .git/config 设成
+# 只读，set-url 仍然 rc=0。）
+# 但锁**不能**在跑之前就摆好：`git remote add` 同样要写 config，第 3 步会先撞上它 ——
+# 失败点就从第 7 步前移到第 3 步，这条用例就不再是它声称要测的东西了。所以让锁在第 3
+# 步之后才出现：第 3 步的 `git push --mirror` 会调用 pre-push hook，hook 落锁、返回 0
+# （stdin 必须读掉，否则 git 写 ref 列表时吃到 EPIPE，注入就变成"第 3 步失败"）。
+# 落锁还得卡在**最后一次** push 上：第 3 步按 tier1 -> tier2 顺序推，tier1 那次就落锁
+# 的话，紧接着的 tier2 `remote add` 会先撞上它（实测：输出变成 "step 3 (mirror)
+# FAILED: cannot add remote backup-t2"）。backup-t2 是最后一次。
 repo_lock=$(make_tmp_repo); name_lock=$(basename "$repo_lock")
 ( cd "$repo_lock" && git remote add origin "$ORIGIN_URL" ) >/dev/null 2>&1
-: > "$repo_lock/.git/config.lock"
+printf '#!/usr/bin/env bash\ncat >/dev/null 2>&1 || true\ncase "$1" in backup-t2) : > %q ;; esac\n' \
+  "$repo_lock/.git/config.lock" > "$repo_lock/.git/hooks/pre-push"
+chmod +x "$repo_lock/.git/hooks/pre-push"
 out=$( cd "$repo_lock" && bash "$PREPARE" 2>&1 ); rc=$?
 assert_exit 1 "$rc"                                # §2.1：1 = 通用失败 / 前置条件不满足
 assert_not_contains "$out" "prepare OK"
 assert_contains "$out" "step 7"                    # 消息必须点明失败的**是哪一步**
-assert_file "$repo_lock/.git/hooks/pre-push"       # 而且确实走到了第 7 步，不是更早处失败的
+# 失败的必须**只有**第 7 步。注入跑偏到第 3 步时这条会红（实测：把锁在跑之前就摆好，
+# 输出是 "step 3 (mirror) FAILED: cannot add remote …"）。
+assert_not_contains "$out" "step 3"
+# 夹具自证：锁真的被 hook 落下了 —— 否则"第 7 步失败"可能是别的原因造成的。
+assert_file "$repo_lock/.git/config.lock"
+# 走到过第 7 步的凭证：prepare 在锁 origin **之前**装好了 hook，把注入的那个 pre-push
+# 覆盖掉了。这里必须用**内容**判，不能用存在性判 —— 存在性现在恒真（文件是本用例写的）。
+assert_not_contains "$(cat "$repo_lock/.git/hooks/pre-push" 2>/dev/null)" "config.lock"
+assert_contains "$(cat "$repo_lock/.git/hooks/pre-push" 2>/dev/null)" "sdd-fullauto-lib"
 # 非空洞的下半截：不许留下"锁过了"的假档案；origin 也必须真的没被锁上（否则上面那些
 # 断言只证明了"它报了个错"，而仓库被它改坏了）。
 assert_no_file "$SDD_FULLAUTO_TIER2/$name_lock/origin-push-url.bak"
@@ -180,11 +208,7 @@ t_begin "prepare: set-url 报成功但没生效时也中止（判据是结果，
 repo_shim=$(make_tmp_repo); name_shim=$(basename "$repo_shim")
 ( cd "$repo_shim" && git remote add origin "$ORIGIN_URL" ) >/dev/null 2>&1
 shim_dir="$sandbox/gitshim"
-mkdir -p "$shim_dir"
-real_git=$(command -v git)                         # 必须在改 PATH 之前取
-printf '#!/usr/bin/env bash\ncase "$*" in *"set-url --push"*) exit 0 ;; esac\nexec %q "$@"\n' \
-  "$real_git" > "$shim_dir/git"
-chmod +x "$shim_dir/git"
+make_git_shim "$shim_dir" '*"set-url --push"*' 0
 out=$( cd "$repo_shim" && PATH="$shim_dir:$PATH" bash "$PREPARE" 2>&1 ); rc=$?
 assert_exit 1 "$rc"
 assert_not_contains "$out" "prepare OK"
@@ -293,5 +317,109 @@ else
   assert_exit 0 "$rc"
   assert_eq "$(git -C "$repo" remote get-url --push origin 2>/dev/null)" "$ORIGIN_URL"
 fi
+
+# ---------- G6：tier 路径不是词分割的输入 ----------
+# tier 路径是用户配置的，可以含空格 / 单引号 / 反斜杠。`for t in $(fa_tiers)` 会把它劈成
+# 两个词，第二段是**相对**路径，照样被喂进 fa_tier_ensure，而那里的 `mkdir -p "$(dirname
+# …)"` 会**在工作区里造出空目录**。空目录不被 git 跟踪：`git status` 干干净净，证据肉眼
+# 不可见 —— 而"备份目录必须在工作区之外"这条判据已经被绕过去了。所以这三条用例的判据
+# 一律是 `ls -A` 的**全量比对**，不是 `git status`。
+
+t_begin "prepare: tier 路径含空格 —— 产物落在配置的目录里，工作区一个条目都不多"
+sp1="$sandbox/tier 1"; sp2="$sandbox/tier 2"
+mkdir -p "$sp1"
+repo_sp=$(make_tmp_repo); name_sp=$(basename "$repo_sp")
+before_sp=$(ls -A "$repo_sp")
+out=$( cd "$repo_sp" && SDD_FULLAUTO_TIER1="$sp1" SDD_FULLAUTO_TIER2="$sp2" \
+       bash "$PREPARE" 2>/dev/null ); rc=$?
+assert_exit 0 "$rc"
+assert_contains "$out" "TIER1=$sp1/$name_sp"
+assert_contains "$out" "TIER2=$sp2/$name_sp"
+# 正面：两个 tier 都被**真的**写了东西（"exit 0 但什么都没写"不是成功）
+assert_contains "$(ls "$sp1/$name_sp"/*.bundle 2>/dev/null)" ".bundle"
+assert_contains "$(ls "$sp2/$name_sp"/*.bundle 2>/dev/null)" ".bundle"
+# 反面 1：被截断的兄弟目录。旧代码拿第一段（$sandbox/tier）当 tier 建出来并写 .repo-root。
+assert_no_file "$sandbox/tier"
+# 反面 2：第二段 `1`/`2` 是相对路径，会作为空目录落在**工作区**里。
+assert_no_file "$repo_sp/1"
+assert_eq "$(ls -A "$repo_sp")" "$before_sp"
+
+t_begin "prepare: tier 路径含反斜杠不丢字符（read 少了 -r 就在这里红）"
+bs1="$sandbox/b\\1"; bs2="$sandbox/b\\2"
+mkdir -p "$bs1" "$bs2"
+repo_bs=$(make_tmp_repo); name_bs=$(basename "$repo_bs")
+before_bs=$(ls -A "$repo_bs")
+out=$( cd "$repo_bs" && SDD_FULLAUTO_TIER1="$bs1" SDD_FULLAUTO_TIER2="$bs2" \
+       bash "$PREPARE" 2>/dev/null ); rc=$?
+assert_exit 0 "$rc"
+# 逐行读若用了不带 -r 的 read，`b\1` 会被吃成 `b1`，这两个断言就红了（实测）。
+assert_contains "$out" "TIER1=$bs1/$name_bs"
+assert_contains "$out" "TIER2=$bs2/$name_bs"
+assert_contains "$(ls "$bs2/$name_bs"/*.bundle 2>/dev/null)" ".bundle"
+assert_eq "$(ls -A "$repo_bs")" "$before_bs"
+
+t_begin "prepare: tier 路径含单引号且含空格 —— 只许成功或干净失败，绝不许截断"
+q1="$sandbox/ti'er 1"; q2="$sandbox/ti'er 2"
+mkdir -p "$q1"
+repo_q=$(make_tmp_repo); name_q=$(basename "$repo_q")
+before_q=$(ls -A "$repo_q")
+out=$( cd "$repo_q" && SDD_FULLAUTO_TIER1="$q1" SDD_FULLAUTO_TIER2="$q2" \
+       bash "$PREPARE" 2>&1 ); rc=$?
+# 本机 git（MSYS）写不进含单引号的目录：同一路径上裸跑 `git bundle create` 实测 rc=128
+# 或 rc=0 但文件不落地（fa_backup_create 的 [ -s ] 会把它判成失败）。所以两条路都合法：
+#   成功 -> 产物必须在**配置的**那个目录里；
+#   失败 -> 消息必须点名**完整**的配置路径（路径一旦被截断，完整串就不可能出现）。
+case "$rc" in
+  0) assert_contains "$(ls "$q2/$name_q"/*.bundle 2>/dev/null)" ".bundle" ;;
+  *) assert_contains "$out" "$q1" ;;
+esac
+# 反面：截断出来的兄弟目录 `$sandbox/ti'er` 绝不能被建出来（旧代码会把它 ensure 成 tier1）。
+assert_no_file "$sandbox/ti'er"
+assert_eq "$(ls -A "$repo_q")" "$before_q"
+
+# ---------- 第 3 步的三条结果 ----------
+# `git remote add/set-url` 丢弃退出码、mirror push 只 warn、`mirror ready:` 无条件打印：
+# 实测修复前 add 全失败时 rc=0、两行 mirror ready 照印、REMOTES= 为空；push 全失败时
+# rc=0、`prepare OK`，而镜像里 **0 个 ref**。与第 7 步（origin 锁定）同一类失效形态 ——
+# 工具报告它做成了一件没做成的事。三条路径各一条用例：add / set-url 是两条不同分支。
+
+t_begin "prepare: 第 3 步 remote add 失败 → exit 3、点名 step 3、不印 mirror ready 与 OK"
+mkdir -p "$sandbox/t1"
+repo_add=$(make_tmp_repo)
+make_git_shim "$sandbox/shim-add" '*"remote add"*' 1
+out=$( cd "$repo_add" && SDD_FULLAUTO_TIER1="$sandbox/t1" SDD_FULLAUTO_TIER2="$sandbox/t2" \
+       PATH="$sandbox/shim-add:$PATH" bash "$PREPARE" 2>&1 ); rc=$?
+assert_exit 3 "$rc"
+assert_contains "$out" "step 3"
+assert_not_contains "$out" "mirror ready"
+assert_not_contains "$out" "prepare OK"
+
+t_begin "prepare: 第 3 步 mirror push 失败 → exit 3、点名 step 3、不印 mirror ready 与 OK"
+mkdir -p "$sandbox/t1"
+repo_push=$(make_tmp_repo); name_push=$(basename "$repo_push")
+make_git_shim "$sandbox/shim-push" '*"push --quiet --mirror"*' 1
+out=$( cd "$repo_push" && SDD_FULLAUTO_TIER1="$sandbox/t1" SDD_FULLAUTO_TIER2="$sandbox/t2" \
+       PATH="$sandbox/shim-push:$PATH" bash "$PREPARE" 2>&1 ); rc=$?
+assert_exit 3 "$rc"
+assert_contains "$out" "step 3"
+assert_not_contains "$out" "mirror ready"
+assert_not_contains "$out" "prepare OK"
+# 非空洞：镜像目录**是存在的**（`git init --bare` 跑过），只是里面一个 ref 都没有 ——
+# 这正是"存在但不含数据"的失效形态，只判目录存在抓不住它。断言落在 tier1 上：第 3 步
+# 按 tier1 -> tier2 走，tier1 那次推失败就当场中止，tier2 的镜像根本还没建。
+assert_file "$sandbox/t1/$name_push/$name_push.git/HEAD"
+assert_not_contains "$(git -C "$sandbox/t1/$name_push/$name_push.git" show-ref 2>/dev/null)" \
+  "$(git -C "$repo_push" rev-parse HEAD)"
+
+t_begin "prepare: 第 3 步 remote set-url 失败（远端已存在）→ exit 3、点名 step 3"
+# 复用 $repo：它身上挂着前面几轮 prepare 留下的 backup-t1/backup-t2，于是第 3 步走的是
+# "更新既有远端"分支 —— 与 add 分支是两条不同的代码路径，各要一条用例。
+mkdir -p "$sandbox/t1"
+make_git_shim "$sandbox/shim-seturl" '*"remote set-url backup"*' 1
+out=$( cd "$repo" && PATH="$sandbox/shim-seturl:$PATH" bash "$PREPARE" 2>&1 ); rc=$?
+assert_exit 3 "$rc"
+assert_contains "$out" "step 3"
+assert_not_contains "$out" "mirror ready"
+assert_not_contains "$out" "prepare OK"
 
 t_summary

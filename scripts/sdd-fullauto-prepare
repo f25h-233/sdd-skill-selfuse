@@ -90,16 +90,22 @@ fa_log "prepare: repo=$root label=$label"
 tiers=""
 tier1=""
 tier2=""
-# 这里的 `$(fa_tiers)` **有意不加引号**：要的就是词分割，逐行遍历 tier 列表。
-# fa_tiers 的每一行是一个 tier 目录路径（本机路径不含空白）。G6 的"展开一律加引号"
-# 针对的是路径/内容展开，不针对这个列表遍历。
-#
 # **按身份认 tier，不按行号认。** fa_tiers 的行数不固定：tier1 基目录不存在（移动盘
 # 没插）时它只输出 tier2 那一行。按行号认的版本会把那唯一一行当成 tier1，随后因
 # tier2 为空而 `fatal 3` —— 实测 rc=3，而计划自己的用例要求这种情况下 exit 0，
 # §2 也写明"tier1 可选、tier2 恒写，缺 tier1 只是警告"。恒存在的 tier2 是锚点。
+#
+# **按行遍历，不按词分割。** tier 路径来自用户配置（SDD_FULLAUTO_TIER1/2），它可以含
+# 空格、单引号、反斜杠 —— `D:\My Backups` 这类写法是常态。`for t in $(fa_tiers)` 会把
+# 它劈成两个词，而第二个词（形如 `Backups/<repo>` 的**相对**路径）照样被喂进
+# fa_tier_ensure；那里第一件事就是 `mkdir -p "$(dirname …)"`，于是**工作区里被造出
+# 一个空目录**。空目录不被 git 跟踪，`git status` 干净得像什么都没发生 —— 而
+# fa_tier_ensure 的"备份目录必须在工作区之外"这条判据已经被整个绕过去了。
+# 实测：TIER1="$sb/tier 1" 时仓库里多出 `1/` 与 `2/` 两个空目录，rc=3，git status 干净。
+# `IFS= read -r` 逐行读：不分裂、不解释反斜杠。用进程替换而不是管道，是为了让循环体在
+# **当前 shell** 里跑 —— 管道的右侧是子 shell，tier1/tier2 的赋值会在那里丢掉。G6。
 tier2_anchor=$(fa_tier2_dir)
-for t in $(fa_tiers); do
+while IFS= read -r t || [ -n "$t" ]; do
   if [ "$t" = "$tier2_anchor" ]; then
     tier2=$t
     continue
@@ -109,7 +115,7 @@ for t in $(fa_tiers); do
     tier1=$t
     tiers="$tiers $t"
   fi
-done
+done < <(fa_tiers)
 
 if [ -z "$tier2" ]; then
   fatal 3 "tier2 (fallback) is mandatory but unavailable"
@@ -126,7 +132,12 @@ fi
 # tier 目录（backup-t1 -> fa_tier1_dir、backup-t2 -> fa_tier2_dir），名字错了，镜像失败的
 # 留痕就会落去错误的 tier（实测：tier1 缺席时退回 .git/），而留痕正是它存在的理由。
 # `$tier1 $tier2` 里只有 tier2 恒在，所以判等即身份。
-for t in $tier1 $tier2; do
+#
+# 遍历必须**引号化 + 跳过空值**：`for t in $tier1 $tier2` 同样靠词分割，含空格的 tier
+# 路径会在这里再被劈一次（镜像落到被截断的路径上）。空 tier1 = 盘没插 = 少一个 tier，
+# 不是错误，只是这个循环里少一次迭代。
+for t in "$tier1" "$tier2"; do
+  [ -n "$t" ] || continue
   mirror="$t/$name.git"
   if [ ! -d "$mirror" ]; then
     git init --quiet --bare "$mirror" >/dev/null 2>&1 || fatal 3 "cannot create mirror: $mirror"
@@ -136,13 +147,31 @@ for t in $tier1 $tier2; do
   else
     rname="backup-t1"
   fi
+  # 三条结果逐一检查，全都非零即中止：第 3 步的产出就是"持续镜像的落点"，它没落成时
+  # 只 warn 再印 OK，正是第 7 步（origin 锁定）在 round 2 已经定过性的那种失效形态 ——
+  # 工具报告它做成了一件没做成的事。实测（修复前）：远程 add 全失败时 rc=0、两行
+  # `mirror ready:` 照印、REMOTES= 为空；镜像 push 全失败时 rc=0、`prepare OK`，
+  # 而 mirror 里 **0 个 ref**。失败一律 fatal 3（= 目标不可写，§2.1 冻结表），
+  # 与 `git init --bare` 失败走同一个码：都发生在同一个 tier 上。
+  # 缺席的 tier 在上面的 `continue` 里已经被跳过 —— "没有这个 tier"与"这个 tier 的
+  # 镜像没做成"是两件事，前者不是错误。
   if git remote 2>/dev/null | grep -qxF "$rname"; then
-    git remote set-url "$rname" "$mirror" >/dev/null 2>&1
+    git remote set-url "$rname" "$mirror" >/dev/null 2>&1 \
+      || fatal 3 "step 3 (mirror) FAILED: cannot point remote $rname at $mirror"
   else
-    git remote add "$rname" "$mirror" >/dev/null 2>&1
+    git remote add "$rname" "$mirror" >/dev/null 2>&1 \
+      || fatal 3 "step 3 (mirror) FAILED: cannot add remote $rname -> $mirror"
   fi
-  git push --quiet --mirror "$rname" >/dev/null 2>&1 \
-    || fa_warn "initial mirror push failed: $rname"
+  # 空仓库（unborn HEAD，一次提交都没有）里 `git push --mirror` 报
+  # "No refs in common and none specified; doing nothing." 并以 128 退出 —— 那是
+  # "没有东西可推"，不是"镜像没建成"。两者必须分开：仓库一个 ref 都没有时跳过推送，
+  # 让第 4 步以它原本的 exit 4 报出真正的病因（没有历史可打包），而不是在这里被误判成
+  # "目标不可写"。判据是本地 ref 的存在性，不去解析 git 的（可本地化的）文案。
+  if [ -n "$(git for-each-ref --count=1 2>/dev/null)" ]; then
+    if ! err=$(git push --quiet --mirror "$rname" 2>&1); then
+      fatal 3 "step 3 (mirror) FAILED: initial push to $rname ($mirror) did not land — the mirror exists but holds no refs, so nothing would survive a disk loss. git said: ${err:-<no output>}"
+    fi
+  fi
   fa_log "mirror ready: $rname -> $mirror"
 done
 remotes=$(git remote 2>/dev/null | grep -E '^backup-t[12]$' | tr '\n' ',' | sed 's/,$//')
@@ -150,7 +179,8 @@ remotes=$(git remote 2>/dev/null | grep -E '^backup-t[12]$' | tr '\n' ',' | sed 
 # ---- 4. bundles ----
 bundle2=""
 n=1
-for t in $tier1 $tier2; do
+for t in "$tier1" "$tier2"; do
+  [ -n "$t" ] || continue
   b=$(fa_backup_create "$t" "$label") || fatal 4 "bundle create failed in $t"
   if [ "$n" -eq 1 ] && [ -n "$tier1" ]; then
     bundle1=$b
@@ -255,7 +285,12 @@ fa_log "next: bash scripts/sdd-fullauto-preflight"
 # 复原命令只在**档案真的在磁盘上**时才印：一条 `cat` 不存在文件的命令不是帮助，是误导 ——
 # 用户照着敲，得到的是 "No such file or directory"，而他以为那是复原路径。
 if [ -f "$origin_bak" ]; then
+  # 档案路径来自 tier2，同样按"任意字节都可能出现"处理：原先把 $origin_bak 夹在一对单引号
+  # 之间，路径里一旦含单引号，印出来的就不再是一条能用的命令 —— 而这条命令是用户报障时
+  # 唯一可用的路。`printf '%q'` 是 bash 内建，产出的字面量在 bash 里可原样 eval；
+  # 常规路径（无特殊字符）输出与直接拼接完全一致，不改变现有形态。
+  origin_bak_q=$(printf '%q' "$origin_bak")
   fa_log "restore origin push URL with:"
-  fa_log "  git remote set-url --push origin \"\$(cat '$origin_bak')\""
+  fa_log "  git remote set-url --push origin \"\$(cat $origin_bak_q)\""
 fi
 exit 0
