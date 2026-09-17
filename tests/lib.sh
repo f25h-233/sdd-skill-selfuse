@@ -23,9 +23,16 @@ fa_cleanup() {
 }
 
 # 契约不变：stdout 打印一个路径，且该路径是一个真实存在的空目录。
+# FA_TMP_ROOT 缺失或被删时**大声失败**，不再打印一个空行返回 0 —— 那会让调用者
+# 拿到空路径 "" 并一路当作路径用下去（F3）。mktemp 自身失败同理，否则同样是
+# "静默空路径" 这一种故障。
 fa_tmp() {
   local d
-  d=$(mktemp -d "$FA_TMP_ROOT/tmp.XXXXXX")
+  if [ -z "${FA_TMP_ROOT:-}" ] || [ ! -d "$FA_TMP_ROOT" ]; then
+    printf 'fa_tmp: FA_TMP_ROOT is unset or missing (expected a live temp dir)\n' >&2
+    return 1
+  fi
+  d=$(mktemp -d "$FA_TMP_ROOT/tmp.XXXXXX") || return 1
   printf '%s\n' "$d"
 }
 
@@ -57,7 +64,7 @@ t_ok() {
 t_fail() {
   FA_TEST_FAIL=$((FA_TEST_FAIL + 1))
   printf '  FAIL %s\n' "$FA_TEST_CASE"
-  printf '       %s\n' "$*" >&2
+  printf '       %s\n' "$*"
 }
 
 assert_eq() {
