@@ -26,18 +26,53 @@ t_begin "fa_backup_create: bundle 非空"
 if [ -s "$dest/b1.bundle" ]; then t_ok; else t_fail "bundle is empty"; fi
 
 t_begin "fa_backup_create: 目标目录不可写时 exit 3"
-mkdir -p "$dest/ro" && chmod 500 "$dest/ro"
-out=$( cd "$repo" && fa_backup_create "$dest/ro/sub" "bx" 2>/dev/null ); rc=$?
-chmod 700 "$dest/ro"
-# 偏差记录（见 task-2-report.md）：本机 chmod 不阻断写入 —— NTFS ACL 与 POSIX
-# mode 不是一回事，实测 mkdir -p 进 500 目录 rc=0 且 [ -w ] 为真。这是平台相关
-# case，按逃逸舱标记为 skip：不删 case、不把断言改成无条件。在真正遵守 POSIX
-# mode 的平台（Linux/macOS）上仍走下面的 assert_exit 3 分支。
-if [ "$rc" -eq 0 ]; then
-  printf '  skip %s (chmod does not block writes on this machine)\n' "$FA_TEST_CASE"
-else
-  assert_exit 3 "$rc"
-fi
+# 便携触发：让路径里某个组件是**普通文件**，mkdir -p 必然失败 → exit 3，本机与
+# Linux/macOS 行为一致。原先用 chmod 500 的夹具在本机无效（NTFS ACL 与 POSIX mode
+# 不是一回事，实测 500 目录仍可写）—— 那才是这条 case 当初只能 skip 的原因，与
+# 被测代码无关。夹具换掉后断言可以真跑，不再 skip。
+: > "$dest/blocked"
+out=$( cd "$repo" && fa_backup_create "$dest/blocked/sub" "bx" 2>/dev/null ); rc=$?
+assert_exit 3 "$rc"
+
+# ---------- label 合法性（I1） ----------
+# label 是 CLI 可控输入（prepare --label），却被拼进 out="$dest/$label.bundle" 并参与
+# rm -f。拼接真相是 "$label" 后接**字面量** ".bundle"：
+#   label=".."      -> $dest/...bundle    —— 合法文件名，落在 $dest 内
+#   label="../evil" -> $dest/../evil.bundle —— 真正的越界：$dest 之外（实测修前 rc=0，
+#                                              $dest 外的文件先被 rm -f 再被 bundle 覆写）
+# 所以哨兵必须放在 ../evil 那条真实越界路径上；放在 $dest/../...bundle（".." 的形态）
+# 是钉不住这个漏洞的。". / .." 仍要拒：它们会抹掉 $dest 内的同名文件，且没有合法用途。
+t_begin "fa_backup_create: label 越界（../evil）时 exit 2 且 $dest 外的哨兵文件原封不动（I1）"
+destparent=$(cd "$dest/.." && pwd -P)
+sentinel="$destparent/evil.bundle"   # 修前 rm -f 删掉、随后 git bundle 覆写的正是这里
+printf 'SENTINEL-DO-NOT-DELETE\n' > "$sentinel"
+out=$( cd "$repo" && fa_backup_create "$dest" "../evil" 2>/dev/null ); rc=$?
+assert_exit 2 "$rc"
+assert_file "$sentinel"
+assert_eq "$(cat "$sentinel")" "SENTINEL-DO-NOT-DELETE"
+
+t_begin "fa_backup_create: label 为 .. 时 exit 2（I1）"
+( cd "$repo" && fa_backup_create "$dest" ".." 2>/dev/null ); assert_exit 2 "$?"
+
+t_begin "fa_backup_create: label 为 . 时 exit 2（I1）"
+( cd "$repo" && fa_backup_create "$dest" "." 2>/dev/null ); assert_exit 2 "$?"
+
+t_begin "fa_backup_create: label 为空串时 exit 2（I1）"
+( cd "$repo" && fa_backup_create "$dest" "" 2>/dev/null ); assert_exit 2 "$?"
+
+t_begin "fa_backup_create: label 含斜杠（a/b）时 exit 2（I1）"
+( cd "$repo" && fa_backup_create "$dest" "a/b" 2>/dev/null ); assert_exit 2 "$?"
+
+t_begin "fa_backup_create: label 含反斜杠时 exit 2（I1；Windows 上也是路径分隔符）"
+( cd "$repo" && fa_backup_create "$dest" 'a\b' 2>/dev/null ); assert_exit 2 "$?"
+
+# 正例：白名单不能过窄。时间戳形态（生产 label 最可能长成的样子）必须原样接受，
+# 且 stdout 契约（打印 bundle 路径）不变。
+t_begin "fa_backup_create: 白名单内的正常 label 仍可用（I1 正例）"
+out=$( cd "$repo" && fa_backup_create "$dest" "2026-09-17T22.30_v1-x" ); rc=$?
+assert_exit 0 "$rc"
+assert_eq "$out" "$dest/2026-09-17T22.30_v1-x.bundle"
+assert_file "$dest/2026-09-17T22.30_v1-x.bundle"
 
 # ---------- verify ----------
 t_begin "fa_backup_verify: 健康 bundle 通过"
