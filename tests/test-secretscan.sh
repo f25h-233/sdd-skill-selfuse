@@ -106,4 +106,39 @@ out=$( cd "$repo" && fa_secret_scan_tracked ); rc=$?
 assert_exit 8 "$rc"
 assert_not_contains "$out" "untracked_secret.txt"
 
+# ---------- 输出噪声：只出命中行 ----------
+# 哨兵 END 是必需的：命令替换会吃掉尾随换行，没有它，噪声全在尾部时这条断言
+# 会"通过" —— 而那正是旧实现的样子（命中行在前、每文件一个空行在后）。
+t_begin "fa_secret_scan_tracked: 只输出命中行，不夹带空行噪声"
+out=$( cd "$repo" && { fa_secret_scan_tracked; printf 'END\n'; } )
+blanks=$(printf '%s\n' "$out" | grep -c '^$')
+assert_eq "$blanks" "0"
+
+# ---------- 自排除按 basename（接受假阴性），但库目录本身不豁免 ----------
+cp "$work/sk.txt" "$repo/secretscan.sh"
+mkdir -p "$repo/scripts/sdd-fullauto-lib"
+cp "$work/sk.txt" "$repo/scripts/sdd-fullauto-lib/looks_like_common.sh"
+( cd "$repo" && git add secretscan.sh scripts/sdd-fullauto-lib/looks_like_common.sh ) >/dev/null 2>&1
+t_begin "fa_secret_scan_tracked: 扫描器自己的文件名被自排除（已知假阴性）"
+out=$( cd "$repo" && fa_secret_scan_tracked ); rc=$?
+assert_not_contains "$out" "secretscan.sh"
+
+t_begin "fa_secret_scan_tracked: 库目录里的真密钥仍被扫出（排除按 basename，不按目录）"
+assert_exit 8 "$rc"
+assert_contains "$out" "looks_like_common.sh"
+
+# ---------- 失败关闭：规则文件读不到就不许报 clean ----------
+mkdir -p "$work/lib"
+cp "$here/../scripts/sdd-fullauto-lib/secretscan.sh" "$work/lib/secretscan.sh"
+t_begin "fa_secret_scan_paths: 规则文件缺失时失败关闭 rc=1（不是 0）"
+out=$( . "$work/lib/secretscan.sh" && fa_secret_scan_paths "$work/sk.txt" 2>/dev/null ); rc=$?
+assert_exit 1 "$rc"
+assert_eq "$out" ""
+
+: > "$work/lib/secretscan.rules"
+t_begin "fa_secret_scan_paths: 规则文件为空时失败关闭 rc=1"
+out=$( . "$work/lib/secretscan.sh" && fa_secret_scan_paths "$work/sk.txt" 2>/dev/null ); rc=$?
+assert_exit 1 "$rc"
+assert_eq "$out" ""
+
 t_summary
