@@ -120,13 +120,22 @@ fi
 [ -n "$tier1" ] || fa_warn "tier1 (off-drive) unavailable — running on fallback tier only"
 
 # ---- 3. bare mirror + remotes ----
-n=1
+# remote 名按 **tier 身份** 命名，不按循环序号。按序号命名的版本在 tier1 缺席时（移动盘
+# 没插 —— 恰恰是主场景）会把唯一那个、指向**兜底 tier** 的镜像叫成 backup-t1：名字撒谎。
+# 没有正则因此失配（hook 与 audit 都用 `^backup-t[12]$`），但 post-commit 会拿名字反查
+# tier 目录（backup-t1 -> fa_tier1_dir、backup-t2 -> fa_tier2_dir），名字错了，镜像失败的
+# 留痕就会落去错误的 tier（实测：tier1 缺席时退回 .git/），而留痕正是它存在的理由。
+# `$tier1 $tier2` 里只有 tier2 恒在，所以判等即身份。
 for t in $tier1 $tier2; do
   mirror="$t/$name.git"
   if [ ! -d "$mirror" ]; then
     git init --quiet --bare "$mirror" >/dev/null 2>&1 || fatal 3 "cannot create mirror: $mirror"
   fi
-  rname="backup-t$n"
+  if [ "$t" = "$tier2" ]; then
+    rname="backup-t2"
+  else
+    rname="backup-t1"
+  fi
   if git remote 2>/dev/null | grep -qxF "$rname"; then
     git remote set-url "$rname" "$mirror" >/dev/null 2>&1
   else
@@ -135,7 +144,6 @@ for t in $tier1 $tier2; do
   git push --quiet --mirror "$rname" >/dev/null 2>&1 \
     || fa_warn "initial mirror push failed: $rname"
   fa_log "mirror ready: $rname -> $mirror"
-  n=$((n + 1))
 done
 remotes=$(git remote 2>/dev/null | grep -E '^backup-t[12]$' | tr '\n' ',' | sed 's/,$//')
 
@@ -174,11 +182,59 @@ for h in post-commit pre-push; do
   chmod +x "$hook_dir/$h" 2>/dev/null
 done
 
-origin_push=$(git remote get-url --push origin 2>/dev/null || true)
-if [ -n "$origin_push" ] && [ "$origin_push" != "DISABLED" ]; then
-  printf '%s\n' "$origin_push" > "$tier2/origin-push-url.bak"
-  git remote set-url --push origin DISABLED >/dev/null 2>&1 \
-    || fa_warn "could not disable origin push URL"
+# 锁 origin 是第 7 步的后半，也是"无人值守的一夜推不上公开上游"的唯一保证。
+# **写不进去时不能只 warn 再印 OK** —— 那正是本项目存在的理由所指的失效形态：工具报告
+# 它做成了一件没做成的事。所以锁定失败 = 中止 + 非零退出码，并点明是哪一步。
+# origin 不存在 = 无可锁定，不是错误（静默成功）。
+origin_exists=0
+# 用 here-doc 而不是 `git remote | grep -qx`：pipefail 下 grep -q 命中即退出会让写端吃
+# SIGPIPE，整条管道返回非零，`if` 就把"origin 存在"读成了"不存在"。
+while IFS= read -r r; do
+  if [ "$r" = "origin" ]; then origin_exists=1; fi
+done <<EOF
+$(git remote 2>/dev/null || true)
+EOF
+
+origin_bak="$tier2/origin-push-url.bak"
+if [ "$origin_exists" -eq 1 ]; then
+  origin_push=$(git remote get-url --push origin 2>/dev/null || true)
+  if [ "$origin_push" = "DISABLED" ]; then
+    # 幂等：已经锁过了。**不重写** origin_bak —— 那会把原值覆盖成 DISABLED，复原路径
+    # 当场永久断掉。没有档案时明说，绝不印一条 cat 不存在文件的假复原命令。
+    if [ -f "$origin_bak" ]; then
+      fa_log "origin push URL already locked (DISABLED); original archived at $origin_bak"
+    else
+      fa_warn "origin push URL is already DISABLED but $origin_bak is missing — the original URL is not recoverable from here"
+    fi
+  elif [ -z "$origin_push" ]; then
+    # 没有 URL 的 origin 什么也推不出去：目标已经达成，只是没有原值可存档。
+    fa_warn "origin exists but has no push URL; nothing to lock or archive"
+  else
+    # 两段式：原值先落 .tmp（**此刻还没锁**），set-url 成功、且复读确认生效之后，才发布
+    # 成 origin-push-url.bak。两种朴素顺序各丢一头 ——
+    #  先写 .bak 再锁：锁失败会留下一份"锁过了"的假档案，后来的人（与复原命令）会信它；
+    #  先锁再写 .bak：写失败会把原值永久丢掉，用户再也回不去上游。
+    bak_tmp="$origin_bak.tmp"
+    printf '%s\n' "$origin_push" > "$bak_tmp" \
+      || fatal 1 "step 7 (origin lockout) FAILED: cannot write $bak_tmp — refusing to disable origin before its URL is archived"
+    if ! err=$(git remote set-url --push origin DISABLED 2>&1); then
+      rm -f "$bak_tmp" 2>/dev/null    # origin 没被动过，原值仍在配置里，不留半成品
+      fatal 1 "step 7 (origin lockout) FAILED: could not point origin's push URL at DISABLED — the upstream is STILL PUSHABLE, so this repo is not ready for an unattended session. git said: ${err:-<no output>}"
+    fi
+    # 判据是**结果**（origin 现在推不动了），不是上面那条命令的退出码。
+    locked=$(git remote get-url --push origin 2>/dev/null || true)
+    if [ "$locked" != "DISABLED" ]; then
+      fatal 1 "step 7 (origin lockout) FAILED: origin's push URL reads back as [$locked], not DISABLED — the upstream may still be pushable"
+    fi
+    # 发布：把原值**直接写进**正式档案，不用 `mv` 收尾。`mv -f 文件 目录` 在 POSIX 下
+    # 是"把文件搬进那个目录里"，**实测 rc=0** —— 发布算"成功"，档案却不在该在的地方。
+    # 写失败则原地停下：此时 origin 已经锁上了，但原值还完整地留在 .tmp 里，消息里点明位置。
+    if ! printf '%s\n' "$origin_push" > "$origin_bak"; then
+      fatal 1 "step 7 (origin lockout) applied, but writing the archive to $origin_bak FAILED — the original push URL is preserved at $bak_tmp"
+    fi
+    rm -f "$bak_tmp" 2>/dev/null
+    fa_log "origin push URL locked (DISABLED); original archived at $origin_bak"
+  fi
 fi
 
 # ---- 清单 ----
@@ -196,6 +252,10 @@ printf 'REMOTES=%s\n' "$remotes"
 printf 'HOOKS=post-commit,pre-push\n'
 printf '\n'
 fa_log "next: bash scripts/sdd-fullauto-preflight"
-fa_log "restore origin push URL with:"
-fa_log "  git remote set-url --push origin \"\$(cat '$tier2/origin-push-url.bak')\""
+# 复原命令只在**档案真的在磁盘上**时才印：一条 `cat` 不存在文件的命令不是帮助，是误导 ——
+# 用户照着敲，得到的是 "No such file or directory"，而他以为那是复原路径。
+if [ -f "$origin_bak" ]; then
+  fa_log "restore origin push URL with:"
+  fa_log "  git remote set-url --push origin \"\$(cat '$origin_bak')\""
+fi
 exit 0

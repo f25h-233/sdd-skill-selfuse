@@ -82,6 +82,37 @@ assert_file "$SDD_FULLAUTO_TIER2/$name/$name.git/HEAD"
 mirror_head=$(git -C "$SDD_FULLAUTO_TIER2/$name/$name.git" rev-parse HEAD 2>/dev/null)
 assert_eq "$mirror_head" "$head_sha"
 
+t_begin "prepare: 远端按 tier 身份命名 —— fallback-only 时叫 backup-t2 且指向 tier2 镜像"
+# 拔盘状态（tier1 基目录不存在）下唯一那个镜像指向的是**兜底 tier**。按循环序号命名的
+# 版本会把它叫成 backup-t1：名字撒谎，而 post-commit 会拿名字反查 tier 目录
+# （backup-t1 -> fa_tier1_dir、backup-t2 -> fa_tier2_dir），名字错了，镜像失败的留痕
+# 就落去错误的 tier（实测：tier1 缺席时退回 .git/）。用**全新**仓库：老仓库身上还挂着
+# 上一次 prepare 留下的 remote，断言会被它污染。
+rb=$(make_tmp_repo); nbn=$(basename "$rb")
+rm -rf "$SDD_FULLAUTO_TIER1"                       # 拔盘
+( cd "$rb" && bash "$PREPARE" >/dev/null 2>&1 )
+assert_contains "$(git -C "$rb" remote 2>/dev/null)" "backup-t2"
+assert_not_contains "$(git -C "$rb" remote 2>/dev/null)" "backup-t1"
+# 名字还得指向它声称的那个 tier，否则只是把撒谎的方向换了一边。git 把 POSIX 路径
+# 记成 Windows 形式（C:/…/t2/…），所以比**路径尾部**而不是整串。
+case "$(git -C "$rb" remote get-url backup-t2 2>/dev/null)" in
+  */t2/"$nbn"/"$nbn".git) t_ok ;;
+  *) t_fail "backup-t2 does not point at the tier2 mirror: [$(git -C "$rb" remote get-url backup-t2 2>/dev/null)]" ;;
+esac
+mkdir -p "$SDD_FULLAUTO_TIER1"                     # 插回盘：后面的用例还要双写
+
+t_begin "prepare: 两个 tier 都在时 backup-t1 -> tier1 镜像、backup-t2 -> tier2 镜像"
+rt=$(make_tmp_repo); ntn=$(basename "$rt")
+( cd "$rt" && bash "$PREPARE" >/dev/null 2>&1 )
+case "$(git -C "$rt" remote get-url backup-t1 2>/dev/null)" in
+  */t1/"$ntn"/"$ntn".git) t_ok ;;
+  *) t_fail "backup-t1 does not point at the tier1 mirror: [$(git -C "$rt" remote get-url backup-t1 2>/dev/null)]" ;;
+esac
+case "$(git -C "$rt" remote get-url backup-t2 2>/dev/null)" in
+  */t2/"$ntn"/"$ntn".git) t_ok ;;
+  *) t_fail "backup-t2 does not point at the tier2 mirror: [$(git -C "$rt" remote get-url backup-t2 2>/dev/null)]" ;;
+esac
+
 # ---------- hooks ----------
 t_begin "prepare: 安装了 post-commit 与 pre-push 两个 hook"
 assert_file "$repo/.git/hooks/post-commit"
@@ -122,6 +153,74 @@ assert_eq "$(cat "$SDD_FULLAUTO_TIER2/$name/origin-push-url.bak" 2>/dev/null)" "
 
 t_begin "prepare: fetch URL 不受影响（只锁 push，不锁 fetch）"
 assert_eq "$(git -C "$repo" remote get-url origin 2>/dev/null)" "$ORIGIN_URL"
+
+t_begin "prepare: origin 锁定写不进去时 exit 1、不印 OK、不留'锁过了'的假档案"
+# 注入的是**真实故障**：git 写 config 之前要拿 .git/config.lock，先占住它。实测
+# `git remote set-url --push origin DISABLED` → rc=128，push URL 原样不动。
+# （另一条直觉路走不通：本机 NTFS 上把 .git/config 设成只读，set-url 仍然 rc=0。）
+# 判据：上游推不动了才算数，所以"锁失败还印 OK"是绝不能有的失效形态。
+repo_lock=$(make_tmp_repo); name_lock=$(basename "$repo_lock")
+( cd "$repo_lock" && git remote add origin "$ORIGIN_URL" ) >/dev/null 2>&1
+: > "$repo_lock/.git/config.lock"
+out=$( cd "$repo_lock" && bash "$PREPARE" 2>&1 ); rc=$?
+assert_exit 1 "$rc"                                # §2.1：1 = 通用失败 / 前置条件不满足
+assert_not_contains "$out" "prepare OK"
+assert_contains "$out" "step 7"                    # 消息必须点明失败的**是哪一步**
+assert_file "$repo_lock/.git/hooks/pre-push"       # 而且确实走到了第 7 步，不是更早处失败的
+# 非空洞的下半截：不许留下"锁过了"的假档案；origin 也必须真的没被锁上（否则上面那些
+# 断言只证明了"它报了个错"，而仓库被它改坏了）。
+assert_no_file "$SDD_FULLAUTO_TIER2/$name_lock/origin-push-url.bak"
+assert_eq "$(git -C "$repo_lock" remote get-url --push origin 2>/dev/null)" "$ORIGIN_URL"
+rm -f "$repo_lock/.git/config.lock"
+
+t_begin "prepare: set-url 报成功但没生效时也中止（判据是结果，不是退出码）"
+# PATH 上放一个 git 壳，只把 `remote set-url --push …` 吞掉（rc=0、什么也不做），其余
+# 一律转给真 git —— 这正是"命令说成功、效果不存在"那种失效。只信退出码的写法在这里会
+# 印 OK，而 origin 照旧可推。
+repo_shim=$(make_tmp_repo); name_shim=$(basename "$repo_shim")
+( cd "$repo_shim" && git remote add origin "$ORIGIN_URL" ) >/dev/null 2>&1
+shim_dir="$sandbox/gitshim"
+mkdir -p "$shim_dir"
+real_git=$(command -v git)                         # 必须在改 PATH 之前取
+printf '#!/usr/bin/env bash\ncase "$*" in *"set-url --push"*) exit 0 ;; esac\nexec %q "$@"\n' \
+  "$real_git" > "$shim_dir/git"
+chmod +x "$shim_dir/git"
+out=$( cd "$repo_shim" && PATH="$shim_dir:$PATH" bash "$PREPARE" 2>&1 ); rc=$?
+assert_exit 1 "$rc"
+assert_not_contains "$out" "prepare OK"
+assert_contains "$out" "reads back as"
+assert_no_file "$SDD_FULLAUTO_TIER2/$name_shim/origin-push-url.bak"
+assert_eq "$(git -C "$repo_shim" remote get-url --push origin 2>/dev/null)" "$ORIGIN_URL"
+
+t_begin "prepare: 档案写不下去时中止，且原值留在 .tmp（锁上了却回不去更糟）"
+# 发布路径被一个**目录**占住：`printf > 目录` 实测 rc=1。此时 origin 已经锁上，若只
+# 警告并继续，用户既回不去上游、也没有可复原的原值。
+repo_bak=$(make_tmp_repo); name_bak=$(basename "$repo_bak")
+( cd "$repo_bak" && git remote add origin "$ORIGIN_URL" ) >/dev/null 2>&1
+mkdir -p "$SDD_FULLAUTO_TIER2/$name_bak/origin-push-url.bak"
+out=$( cd "$repo_bak" && bash "$PREPARE" 2>&1 ); rc=$?
+assert_exit 1 "$rc"
+assert_not_contains "$out" "prepare OK"
+assert_eq "$(cat "$SDD_FULLAUTO_TIER2/$name_bak/origin-push-url.bak.tmp" 2>/dev/null)" "$ORIGIN_URL"
+
+t_begin "prepare: 仓库没有 origin 远端时照常成功，且不写任何复原档案"
+# 无可锁定不是错误 —— 这条与上面三条互为对照：拔掉 origin 就退出 0，锁不上就退出 1。
+repo_noorigin=$(make_tmp_repo)
+out=$( cd "$repo_noorigin" && bash "$PREPARE" 2>&1 ); rc=$?
+assert_exit 0 "$rc"
+assert_contains "$out" "prepare OK"
+assert_no_file "$SDD_FULLAUTO_TIER2/$(basename "$repo_noorigin")/origin-push-url.bak"
+
+t_begin "prepare: origin 已是 DISABLED 但没有复原档案时，不印一条 cat 不存在文件的假命令"
+# 这种状态下锁定是成立的（exit 0 正确），只是原值无从得知。印出来的复原命令必须真能用
+# —— 用户照着敲却拿到 "No such file or directory"，比不给命令更糟。
+repo_locked=$(make_tmp_repo)
+( cd "$repo_locked" && git remote add origin "$ORIGIN_URL" \
+  && git remote set-url --push origin DISABLED ) >/dev/null 2>&1
+out=$( cd "$repo_locked" && bash "$PREPARE" 2>&1 ); rc=$?
+assert_exit 0 "$rc"
+assert_contains "$out" "not recoverable"           # 明说，而不是假装一切正常
+assert_not_contains "$out" '$(cat '
 
 # ---------- wip ----------
 t_begin "prepare: 未提交改动被捕获进 wip.patch"
