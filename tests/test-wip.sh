@@ -42,7 +42,8 @@ t_begin "fa_wip_capture: 已 staged 的文件不算 untracked"
 assert_eq "$(printf '%s' "$out" | cut -f3)" "1"
 
 t_begin "fa_wip_capture: untracked 清单只含 loose.txt"
-assert_eq "$(cat "$dest/c2.untracked.list")" "loose.txt"
+# 清单是 NUL 分隔的记录（见 wip.sh 文件头）：先把 NUL 换成换行再比内容。
+assert_eq "$(tr '\0' '\n' < "$dest/c2.untracked.list")" "loose.txt"
 
 t_begin "fa_wip_capture: tar 里确实包了 untracked 文件"
 assert_contains "$(tar -tf "$dest/c2.untracked.tar" 2>/dev/null)" "loose.txt"
@@ -172,5 +173,89 @@ out=$( cd "$repo" && fa_wip_restore "$dest" "c2" "$repo/subdir" 2>&1 ); rc=$?
 assert_exit 1 "$rc"
 assert_contains "$out" "repo root"
 assert_no_file "$repo/subdir/seed.txt"
+
+# ============================================================
+# 复审第 3 轮（T3-1 / T3-2）：未跟踪清单必须与 core.quotePath 和语言环境无关
+#
+# 本机全局 core.quotePath=false —— 这正是该缺陷在这里一直隐形的原因。靠环境默认值
+# 测不出它，所以 fixture 仓库里**显式**写 core.quotePath，两种取值都测一遍。
+# 每个用例自带 fixture 仓库，互不依赖、也不依赖上面用例留下的树状态。
+# ============================================================
+
+# 建一个 core.quotePath 指定、带三个"麻烦名字"未跟踪文件的仓库 —— 回显仓库路径。
+# 非 ASCII / 空间 / 单引号各一个：**只有非 ASCII 那个**会被 git C 引用成 \345\...
+# （空格与单引号在 git 眼里是可打印字符，quotePath 不动它们），后两个是回归护栏。
+make_qp_repo() {   # $1 = true|false
+  local r
+  r=$(make_tmp_repo) || return 1
+  (
+    cd "$r" || exit 1
+    git config core.quotePath "$1"
+    printf 'hello\n' > '密钥文件.txt'
+    printf 'sp\n'    > 'has space.txt'
+    printf 'sq\n'    > "single'quote.txt"
+  ) >/dev/null 2>&1
+  printf '%s\n' "$r"
+}
+
+qp_repo=$(make_qp_repo true)
+qp_dest=$(fa_tmp)
+
+t_begin "T3-1: core.quotePath=true 时 capture rc=0（一个 CJK 名字不再拖垮整份快照）"
+out=$( cd "$qp_repo" && fa_wip_capture "$qp_dest" "q1" 2>/dev/null ); rc=$?
+assert_exit 0 "$rc"
+
+t_begin "T3-1: count 数的是 NUL 记录，不是行（wc -l 在这份清单上恒为 0）"
+assert_eq "$(printf '%s' "$out" | cut -f3)" "3"
+
+t_begin "T3-1: 清单逐字节原样，不是 C 引用"
+assert_eq "$(tr '\0' '\n' < "$qp_dest/q1.untracked.list" | LC_ALL=C sort | tr '\n' '|')" \
+          "has space.txt|single'quote.txt|密钥文件.txt|"
+
+t_begin "T3-1: tar 里确实有 CJK 成员（不是空 tar）"
+assert_contains "$(tar -tf "$qp_dest/q1.untracked.tar" 2>/dev/null)" "密钥文件.txt"
+
+t_begin "T3-1: quotePath=true 且 LC_ALL=C 时 restore 把三个文件都带回来"
+# LC_ALL=C 打的是另一半：tar 的**列表输出**在 C 语言环境下会把非 ASCII 名字转义成
+# \345\...（实测），照那份清单 mv 必然找不到人。restore 已改为枚举解出来的文件。
+( cd "$qp_repo" && rm -f '密钥文件.txt' 'has space.txt' "single'quote.txt" ) >/dev/null 2>&1
+out=$( cd "$qp_repo" && LC_ALL=C fa_wip_restore "$qp_dest" "q1" "$qp_repo" 2>&1 ); rc=$?
+assert_exit 0 "$rc"
+assert_eq "$(cat "$qp_repo/密钥文件.txt")" "hello"
+assert_eq "$(cat "$qp_repo/has space.txt")" "sp"
+assert_eq "$(cat "$qp_repo/single'quote.txt")" "sq"
+
+qp_repo2=$(make_qp_repo false)
+qp_dest2=$(fa_tmp)
+
+t_begin "T3-1: core.quotePath=false 时行为不变（回归护栏）"
+out=$( cd "$qp_repo2" && fa_wip_capture "$qp_dest2" "q2" 2>/dev/null ); rc=$?
+assert_exit 0 "$rc"
+assert_eq "$(printf '%s' "$out" | cut -f3)" "3"
+assert_contains "$(tar -tf "$qp_dest2/q2.untracked.tar" 2>/dev/null)" "密钥文件.txt"
+( cd "$qp_repo2" && rm -f '密钥文件.txt' 'has space.txt' "single'quote.txt" ) >/dev/null 2>&1
+out=$( cd "$qp_repo2" && fa_wip_restore "$qp_dest2" "q2" "$qp_repo2" 2>&1 ); rc=$?
+assert_exit 0 "$rc"
+assert_eq "$(cat "$qp_repo2/密钥文件.txt")" "hello"
+assert_eq "$(cat "$qp_repo2/has space.txt")" "sp"
+
+dash_repo=$(make_tmp_repo)
+dash_dest=$(fa_tmp)
+printf 'dash\n' > "$dash_repo/-dash.txt"
+printf 'cjk\n'  > "$dash_repo/密钥.txt"
+
+t_begin "T3-1(附带): 以 - 开头的未跟踪名字不再被当成 tar 选项"
+# 同一行代码的第二个静默杀手（实测）：`tar -cf x.tar -T <清单>` 默认把以 - 开头的
+# 名字当选项，一份含 -dash.txt 的清单会让 tar 整个失败（tar: ...:1: unrecognized
+# option → rc=2），capture 静默返回 1。`--null` 隐含 --verbatim-files-from 一并挡掉。
+out=$( cd "$dash_repo" && fa_wip_capture "$dash_dest" "qd" 2>/dev/null ); rc=$?
+assert_exit 0 "$rc"
+assert_eq "$(printf '%s' "$out" | cut -f3)" "2"
+assert_contains "$(tar -tf "$dash_dest/qd.untracked.tar" 2>/dev/null)" "-dash.txt"
+( cd "$dash_repo" && rm -f ./-dash.txt '密钥.txt' ) >/dev/null 2>&1
+out=$( cd "$dash_repo" && fa_wip_restore "$dash_dest" "qd" "$dash_repo" 2>&1 ); rc=$?
+assert_exit 0 "$rc"
+assert_eq "$(cat "$dash_repo/-dash.txt")" "dash"
+assert_eq "$(cat "$dash_repo/密钥.txt")" "cjk"
 
 t_summary

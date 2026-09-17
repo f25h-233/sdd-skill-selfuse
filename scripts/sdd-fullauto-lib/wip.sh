@@ -7,9 +7,29 @@
 #
 # `git diff HEAD` covers staged AND unstaged changes to tracked files
 # (measured). Untracked files are not in any diff, so they are listed with
-# `git ls-files -o --exclude-standard` and packed with tar. We deliberately do
-# NOT use `git add -N` to fold untracked files into the diff — that would
+# `git ls-files -o -z --exclude-standard` and packed with tar. We deliberately
+# do NOT use `git add -N` to fold untracked files into the diff — that would
 # mutate the user's index, which is beyond this tool's authority.
+#
+# The untracked list is NUL-delimited from git to tar, and that is load-bearing
+# rather than stylistic (T3-1, measured): with git's *default*
+# `core.quotePath=true`, `git ls-files -o` without `-z` C-quotes every name that
+# is not plain ASCII — `密钥文件.txt` comes back as `"\345\257\206..."`, a path
+# that exists on no disk. tar then fails on the whole list, and capture used to
+# return 1 with an empty stderr: a single CJK-named file silently killed the
+# entire snapshot. Only machines that have opted out (this one has
+# `core.quotePath=false` globally) hid it.
+#
+# The restore half had the same disease from the other end: `tar -tf` escapes
+# non-printable / high bytes when the locale makes them unprintable (measured:
+# `LC_ALL=C tar -tf` prints that same `\345\257\206` for a CJK member), so the
+# member name would not match anything on disk. Restore therefore enumerates
+# the *unpacked* files with `find . ! -type d -print0` and never trusts tar's
+# listing; that is NUL-delimited too, so names holding a newline stay one name.
+#
+# Convention: `<label>.untracked.list` holds raw `git ls-files -z` records — one
+# name per NUL, trailing NUL included — and the printed count is the number of
+# NUL bytes, not of lines (`wc -l` counts no records at all in that file).
 #
 # `--binary` is MANDATORY on the diff (B-1, measured): without it a modified
 # binary is recorded as a textual "Binary files ... differ" placeholder instead
@@ -54,14 +74,20 @@ fa_wip_capture() {
   tar_list="$dest/$label.untracked.list"
 
   git -C "$root" diff --binary HEAD > "$patch" 2>/dev/null || return 1
-  git -C "$root" ls-files -o --exclude-standard > "$tar_list" 2>/dev/null || return 1
+  # `-z`：名字逐字节落盘，不受 core.quotePath 与语言环境影响（见文件头 T3-1）。
+  git -C "$root" ls-files -o -z --exclude-standard > "$tar_list" 2>/dev/null || return 1
 
-  count=$(wc -l < "$tar_list" 2>/dev/null | tr -d '[:space:]')
+  # 清单是 NUL 记录而不是行：`wc -l` 在这份文件上恒为 0（无换行可数），
+  # 数 NUL 字节才是记录数 —— git -z 给每条记录都补尾 NUL，最后一条也是。
+  count=$(tr -cd '\000' < "$tar_list" 2>/dev/null | wc -c | tr -d '[:space:]')
   [ -n "$count" ] || count=0
 
-  # 空清单也要产出合法的 tar（实测 tar -cf x.tar -T <空文件> 可用），
+  # 空清单也要产出合法的 tar（实测 tar --null -cf x.tar -T <空文件> 可用），
   # 否则还原路径上要到处判空。
-  ( cd "$root" && tar -cf "$tar_p" -T "$tar_list" ) >/dev/null 2>&1 || return 1
+  # `--null` 让 tar 按 NUL 读清单（并隐含 --verbatim-files-from）。
+  # 失败必须出声：把 tar 的失败整个吞掉正是 T3-1 里"快照静默挂掉"的另一半。
+  ( cd "$root" && tar --null -cf "$tar_p" -T "$tar_list" ) >/dev/null 2>&1 \
+    || { fa_warn "untracked list could not be packed (tar failed): $tar_list"; return 1; }
 
   printf '%s\t%s\t%s\n' "$patch" "$tar_p" "$count"
   return 0
@@ -78,6 +104,10 @@ fa_wip_capture() {
 # **目标已存在的一律不动**并逐条告警。这是恢复工具，不是"用旧快照覆盖你更新的工作"
 # 的工具；被跳过的成员内容仍完整留在 tar 里，随时可取回。判定只看"目标是否存在"
 # （不比较 mtime）：同名文件存在即让位给用户当前的版本。
+#
+# 成员清单用 `find . ! -type d -print0` 从**解出来的文件**里枚举，不用 `tar -tf`：
+# tar 的列表输出会随语言环境转义非 ASCII 名字（LC_ALL=C 时 密钥.txt 变 \345\...），
+# 那样枚举出来的名字在磁盘上不存在。NUL 分隔同时让带换行的名字保持一条。
 #
 # B-2: 目标必须是仓库**根**。传子目录时根级文件会被静默跳过、untracked 会落到错误
 # 位置，却仍返回 0 —— 半途而废比直接拒绝更危险，故显式拒绝并给出诊断。
@@ -129,16 +159,18 @@ fa_wip_restore() {
     elif ! tar -xf "$tar_p" -C "$stage" >/dev/null 2>&1; then
       fa_warn "untracked NOT restored: tar could not be unpacked: $tar_p"
       rc_half=1
-    elif ! tar -tf "$tar_p" > "$scratch" 2>/dev/null; then
-      fa_warn "untracked NOT restored: cannot list members of $tar_p"
+    elif ! ( cd "$stage" && find . ! -type d -print0 ) > "$scratch" 2>/dev/null; then
+      fa_warn "untracked NOT restored: cannot enumerate the unpacked files in $stage"
       rc_half=1
     else
       n_restored=0
       n_skipped=0
-      while IFS= read -r member; do
+      # NUL 分隔读（T3-1/T3-2）：名字里带换行也不会被劈成两条。
+      while IFS= read -r -d '' member; do
+        member=${member#./}
         [ -n "$member" ] || continue
         case "$member" in
-          */) continue ;;                               # 目录成员：git ls-files 不产，纯防御
+          */) continue ;;                               # 目录成员：find -type d 已排除，纯防御
           /*|..|../*|*/../*|*/..)                       # 路径穿越：绝不搬出目标之外
             fa_warn "refused unsafe tar member (path escapes target): $member"
             rc_half=1
