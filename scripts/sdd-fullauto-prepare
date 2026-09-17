@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# SDD --fullauto setup. Run this BEFORE starting an unattended session.
+#
+# It builds the disaster-recovery side (bundles + bare mirrors + wip snapshot),
+# proves the backup is restorable (drill), installs the mirror and secret-scan
+# hooks, and removes the ability to push to origin by accident.
+#
+# It does NOT create the fork or the scoped PAT — that is M2 and is inherently
+# manual (GitHub has no API for creating fine-grained PATs).
+#
+# Usage: sdd-fullauto-prepare [--repo DIR] [--label LABEL]
+# Exit:  0 ok / 1 preconditions unmet / 2 usage / 3 target unwritable
+set -uo pipefail
+
+here=$( cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P )
+# shellcheck source=./sdd-fullauto-lib/common.sh
+. "$here/sdd-fullauto-lib/common.sh"
+# shellcheck source=./sdd-fullauto-lib/backup.sh
+. "$here/sdd-fullauto-lib/backup.sh"
+# shellcheck source=./sdd-fullauto-lib/wip.sh
+. "$here/sdd-fullauto-lib/wip.sh"
+
+# 退出码（§2.1 冻结表 / §2.4 CLI 契约）是机械判据，不是给人看的注释。但 fa_die 的
+# 实现是 `printf ...; exit 1` —— 于是本脚本每个 `fa_die "..."; exit N` 里的 N（N≠1）
+# **一行也执行不到**，契约码 3/4/6 全部不可达（实测：tier2 目标不可写时返回 1，
+# 而契约写的是 3）。这里保留 fa_die 的诊断文案与 FATAL 前缀，只把退出码交回调用点。
+# 契约码就是 1 的路径继续用 fa_die，不动。
+fatal() {
+  local rc=$1
+  shift
+  printf '[sdd-fullauto] FATAL: %s\n' "$*" >&2
+  exit "$rc"
+}
+
+usage() {
+  printf 'usage: sdd-fullauto-prepare [--repo DIR] [--label LABEL]\n' >&2
+}
+
+# 渲染 hook 模板：把 __SDD_LIB_DIR__ 换成真实库目录，逐行写出去。
+#
+# 只走"匹配"，不走"替换串"。两个都实测过的坑：
+#  * sed 的替换串里 `&` = 整个匹配文本，`|` 会顶掉分隔符。库路径含 `&` 时实测渲染出
+#    lib="/d/has__SDD_LIB_DIR__x" —— 占位符被塞了回去，rc=0、无任何诊断。装出来的
+#    hook 指向不存在的目录：pre-push 从此拒绝每一次推送，post-commit 静默停止镜像。
+#  * bash 的 ${line//pat/repl} **同样如此**：patsub_replacement 自 bash 5.2 起默认
+#    开启（本机 bash 5.3.15 实测 `&` → 匹配文本）。"改用 bash 替换"并不等于修好。
+# 下面只用 ${var%%pat*} 与 ${var#*pat}：元字符只出现在**模式侧**，结果侧是纯粹的
+# 变量拼接，没有任何解释通道，任何路径都原样落地。
+render_hook() {
+  local tpl=$1 libdir=$2 line rest out
+  [ -r "$tpl" ] || return 1
+  # 末行无换行也要处理：read 在 EOF 且无分隔符时返回非零，`|| [ -n "$line" ]` 把它接住。
+  while IFS= read -r line || [ -n "$line" ]; do
+    rest=$line
+    out=""
+    while case "$rest" in *__SDD_LIB_DIR__*) true ;; *) false ;; esac; do
+      out="$out${rest%%__SDD_LIB_DIR__*}$libdir"
+      rest=${rest#*__SDD_LIB_DIR__}
+    done
+    printf '%s\n' "$out$rest"
+  done < "$tpl" || return 1
+}
+
+repo_arg=""
+label=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --repo)  [ $# -ge 2 ] || { usage; exit 2; }; repo_arg=$2; shift 2 ;;
+    --label) [ $# -ge 2 ] || { usage; exit 2; }; label=$2;   shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage; exit 2 ;;
+  esac
+done
+
+if [ -n "$repo_arg" ]; then
+  cd "$repo_arg" || { fa_die "no such directory: $repo_arg"; exit 1; }
+fi
+
+root=$(fa_repo_root) || { fa_die "not inside a git repository"; exit 1; }
+name=$(fa_repo_name) || exit 1
+# 默认 label 的格式是**钉死的**：必须是 %Y%m%d-%H%M%S，不能带冒号。
+# backup.sh / wip.sh 的 label 白名单只放行 [A-Za-z0-9._-]，而 `date +%FT%T` 会产出
+# 冒号 —— 那样每一次 prepare 都会在 bundle 那一步整批失败。Windows 上冒号本来也不
+# 是合法文件名字符。改这一行前先看这条注释。
+[ -n "$label" ] || label=$(date +%Y%m%d-%H%M%S)
+
+fa_log "prepare: repo=$root label=$label"
+
+# ---- 2. tier 枚举 ----
+tiers=""
+tier1=""
+tier2=""
+# 这里的 `$(fa_tiers)` **有意不加引号**：要的就是词分割，逐行遍历 tier 列表。
+# fa_tiers 的每一行是一个 tier 目录路径（本机路径不含空白）。G6 的"展开一律加引号"
+# 针对的是路径/内容展开，不针对这个列表遍历。
+#
+# **按身份认 tier，不按行号认。** fa_tiers 的行数不固定：tier1 基目录不存在（移动盘
+# 没插）时它只输出 tier2 那一行。按行号认的版本会把那唯一一行当成 tier1，随后因
+# tier2 为空而 `fatal 3` —— 实测 rc=3，而计划自己的用例要求这种情况下 exit 0，
+# §2 也写明"tier1 可选、tier2 恒写，缺 tier1 只是警告"。恒存在的 tier2 是锚点。
+tier2_anchor=$(fa_tier2_dir)
+for t in $(fa_tiers); do
+  if [ "$t" = "$tier2_anchor" ]; then
+    tier2=$t
+    continue
+  fi
+  # 剩下的候选是 tier1：它是否真的可用，要看能否 ensure（盘没插 = 不可用 = 不是错误）
+  if fa_tier_ensure "$t" 2>/dev/null; then
+    tier1=$t
+    tiers="$tiers $t"
+  fi
+done
+
+if [ -z "$tier2" ]; then
+  fatal 3 "tier2 (fallback) is mandatory but unavailable"
+fi
+if ! fa_tier_ensure "$tier2"; then
+  fatal 3 "tier2 not writable or owned by another repo: $tier2"
+fi
+[ -n "$tier1" ] || fa_warn "tier1 (off-drive) unavailable — running on fallback tier only"
+
+# ---- 3. bare mirror + remotes ----
+n=1
+for t in $tier1 $tier2; do
+  mirror="$t/$name.git"
+  if [ ! -d "$mirror" ]; then
+    git init --quiet --bare "$mirror" >/dev/null 2>&1 || fatal 3 "cannot create mirror: $mirror"
+  fi
+  rname="backup-t$n"
+  if git remote 2>/dev/null | grep -qxF "$rname"; then
+    git remote set-url "$rname" "$mirror" >/dev/null 2>&1
+  else
+    git remote add "$rname" "$mirror" >/dev/null 2>&1
+  fi
+  git push --quiet --mirror "$rname" >/dev/null 2>&1 \
+    || fa_warn "initial mirror push failed: $rname"
+  fa_log "mirror ready: $rname -> $mirror"
+  n=$((n + 1))
+done
+remotes=$(git remote 2>/dev/null | grep -E '^backup-t[12]$' | tr '\n' ',' | sed 's/,$//')
+
+# ---- 4. bundles ----
+bundle2=""
+n=1
+for t in $tier1 $tier2; do
+  b=$(fa_backup_create "$t" "$label") || fatal 4 "bundle create failed in $t"
+  if [ "$n" -eq 1 ] && [ -n "$tier1" ]; then
+    bundle1=$b
+  fi
+  if [ "$t" = "$tier2" ]; then
+    bundle2=$b
+  fi
+  n=$((n + 1))
+done
+[ -n "$bundle2" ] || fatal 4 "no tier2 bundle produced"
+
+# ---- 5. wip 快照 ----
+wip_out=$(fa_wip_capture "$tier2" "$label") || { fa_die "wip capture failed"; exit 1; }
+wip_patch=$(printf '%s' "$wip_out" | cut -f1)
+wip_count=$(printf '%s' "$wip_out" | cut -f3)
+
+# ---- 6. 恢复演练（唯一真判据，N-1）----
+head_sha=$(git rev-parse HEAD 2>/dev/null)
+drill_sha=$(fa_backup_drill "$bundle2" "$tier2/drill" "$head_sha") \
+  || fatal 6 "restore drill FAILED for $bundle2 — backup is not trustworthy"
+
+# ---- 7. hooks + origin push URL ----
+hook_dir="$root/.git/hooks"
+for h in post-commit pre-push; do
+  tpl="$here/hooks/$h"
+  [ -f "$tpl" ] || { fa_die "hook template missing: $tpl"; exit 1; }
+  render_hook "$tpl" "$here/sdd-fullauto-lib" > "$hook_dir/$h" \
+    || fatal 3 "cannot install hook: $h"
+  chmod +x "$hook_dir/$h" 2>/dev/null
+done
+
+origin_push=$(git remote get-url --push origin 2>/dev/null || true)
+if [ -n "$origin_push" ] && [ "$origin_push" != "DISABLED" ]; then
+  printf '%s\n' "$origin_push" > "$tier2/origin-push-url.bak"
+  git remote set-url --push origin DISABLED >/dev/null 2>&1 \
+    || fa_warn "could not disable origin push URL"
+fi
+
+# ---- 清单 ----
+printf '\n'
+fa_log "=== prepare OK ==="
+printf 'LABEL=%s\n' "$label"
+printf 'REPO=%s\n' "$root"
+printf 'TIER1=%s\n' "$tier1"
+printf 'TIER2=%s\n' "$tier2"
+printf 'BUNDLE_T2=%s\n' "$bundle2"
+printf 'DRILL_HEAD=%s\n' "$drill_sha"
+printf 'WIP_PATCH=%s\n' "$wip_patch"
+printf 'WIP_UNTRACKED=%s\n' "$wip_count"
+printf 'REMOTES=%s\n' "$remotes"
+printf 'HOOKS=post-commit,pre-push\n'
+printf '\n'
+fa_log "next: bash scripts/sdd-fullauto-preflight"
+fa_log "restore origin push URL with:"
+fa_log "  git remote set-url --push origin \"\$(cat '$tier2/origin-push-url.bak')\""
+exit 0
