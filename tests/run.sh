@@ -6,7 +6,8 @@
 # every other task's "green" is read through. Three ways a broken test file
 # used to slip through as a pass (all measured 2026-09-17):
 #   1. exiting non-zero while printing no FAIL line (crash / syntax error)
-#   2. printing zero assertions at all (empty or no-op test file)
+#   2. printing zero assertions at all (empty / no-op / skip-only test file —
+#      a file that only skips checks nothing, so skips never satisfy the gate)
 #   3. writing "  ok ..." to stderr — stderr used to be merged into stdout
 #      before counting, so a test could forge its own pass
 # All three now count as failures.
@@ -48,9 +49,15 @@ for f in "$here"/test-*.sh; do
     fl=$((fl + 1))
     printf '  FAIL %s (file exited %s without reporting any FAIL)\n' "$(basename "$f")" "$rc"
   fi
-  if [ "$((p + fl + sk))" -eq 0 ]; then
+  # A-1：skip 不算断言。只跳过的文件什么都没检查，在闸门上与"空文件"无法区分，
+  # 所以这里只看 p + fl。sk 仍然统计，仅用于把消息说清楚。
+  if [ "$((p + fl))" -eq 0 ]; then
     fl=$((fl + 1))
-    printf '  FAIL %s (file ran zero assertions)\n' "$(basename "$f")"
+    if [ "$sk" -gt 0 ]; then
+      printf '  FAIL %s (file ran zero assertions (only skips))\n' "$(basename "$f")"
+    else
+      printf '  FAIL %s (file ran zero assertions)\n' "$(basename "$f")"
+    fi
   fi
 
   total_pass=$((total_pass + p))
