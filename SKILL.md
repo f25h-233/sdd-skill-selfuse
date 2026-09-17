@@ -30,6 +30,7 @@ description: Spec-Driven Development（SDD）——经 M1–Mx 多轮实战验�
 | **pipeline**（默认） | `/SDD` 或 `/SDD pipeline` | 无（实现线性）——审查与下一任务实现流水重叠 | 单 implementer 写代码，天然零冲突 | 默认。任务耦合深、计划缺陷率高、不确信并行收益时 |
 | **wave** | `/SDD wave` | 依赖分波，同波任务并行 | 写者表（文件所有权不重叠）+ 逃逸舱收紧 + 聚合点机械检测 + 波级窄审查 | 任务边界干净（不同模块/文件）的中大型计划 |
 | **worktree** | `/SDD worktree` | 每任务独立 git worktree，全并行 | 物理隔离——越界污染不了主工作区；merge 冲突=契约冲突信号 | 高耦合任务、边界算不准、pipeline 太慢而 wave 不敢上时 |
+| **fullauto**（修饰符，非第四模式） | `/SDD pipeline --fullauto` / `/SDD wave --fullauto` | 同 pipeline/wave | **外加**：三闸（prepare → preflight → audit） | 无人值守整夜开发。**先跑 `sdd-fullauto-prepare`，再跑 `sdd-fullauto-preflight`，不通过不许开工** |
 
 **选择判据：**
 - 默认 **pipeline**——不知道选哪个就选它。
@@ -135,6 +136,93 @@ task-brief → 派 implementer(N) → 【立即派 implementer(N+1)，同时】�
 
 ---
 
+## --fullauto：无人值守模式
+
+`--fullauto` 不是"更放手的开关"，而是**加一整套外部约束**——放手越多，约束必须越硬。它是**修饰符不是第四模式**：并行单元、写者表、打架率这些机制全部沿用 pipeline/wave，它只改三件事——**开工前的闸、执行期的纪律、收工后的验收**。
+
+### 三闸（prepare → preflight → audit）
+
+| 闸 | 谁跑 | 何时 | 不过的后果 |
+|---|---|---|---|
+| **prepare** | 人 | 会话前 | 非 0 = 灾备没建成（bundle 失败 / 恢复演练失败 / origin 锁不上），不许开工 |
+| **preflight** | AI | 会话前，紧接 prepare | 任一 FAIL → **拒绝进入 fullauto**（exit 9）。修完重跑，不许"先跑起来看看" |
+| **audit** | 人 | 会话后，**读晨报之前** | 有 FAIL = 机械证据与晨报矛盾 → **信脚本**（exit 10） |
+
+```bash
+# 人跑：备份 + 双 tier 镜像 + hook 安装 + 恢复演练 + 锁 origin（默认作用于当前仓库）
+bash <SDD>/scripts/sdd-fullauto-prepare [--repo DIR] [--label LABEL]
+
+# AI 跑：13 项机械闸，任一 FAIL 即 exit 9
+bash <SDD>/scripts/sdd-fullauto-preflight [--repo DIR]
+
+# 人跑：8 项机械验收，有 FAIL 即 exit 10（base_sha = 会话开始前的 HEAD）
+bash <SDD>/scripts/sdd-fullauto-audit <base_sha> [--repo DIR] [--tasks N]
+```
+
+两条纪律，都来自实测：**prepare 与 preflight 之间不要提交**——bundle 必须覆盖你正要交给会话的那个 HEAD，树一动 drill 就红（实测：prepare 之后又提交，preflight 立刻报 `FAIL drill restore drill FAILED`）；**preflight 不读 prepare 的清单**，它每一项都重新从磁盘推导——信被它闸的东西的闸门不是闸门。
+
+### 双重保险的真实定位：都是灾备，不是隔离
+
+| 层 | 形态 | 买到什么 |
+|---|---|---|
+| 本地双 tier | 全 refs 的 `<label>.bundle` + 未提交改动快照（`--binary` patch + untracked tar），**无条件双写**：T1 `E:\SDD-backups\<repo>\`（离盘；基目录需先存在，不在位只警告不报错）＋ T2 `D:\SDD-backups-fallback\<repo>\`（恒写兜底） | 工作区被 `reset --hard` / `rm -rf` 毁掉后，历史与未提交改动都捞得回来 |
+| GitHub fork | 镜像只推到隔离 fork，PAT 只给该 fork 的 `contents:write`（**M2**：prepare 不建 fork 也不建 PAT——GitHub 没有建 fine-grained PAT 的 API） | 上游仓库不被污染 |
+
+**必须看清二者的定位差异：它们都是灾备，不是隔离。** 备份防的是"东西没了"，fork 防的是"推错了地方"；两者都不阻止会话**读**任何东西、**删**任何东西。真正的隔离——让会话物理上够不着——在 M2（独立账户 / 快照 / 离机副本）。
+
+### 执行纪律改造（覆盖既有机制）
+
+| 既有机制 | 全自动下改为 | 理由 |
+|---|---|---|
+| 逃逸舱"按实际修正并报告" | **关闭** → park-and-continue | 它的前提是有人马上看到 |
+| 需求矛盾"停下报告" | park 掉继续（无人可报） | fail-soft：一个任务卡死不停摆整夜，但更不许硬编 |
+| 5 轮 breaker"停下问人" | park + 汇总进晨报待决清单 | 同上 |
+
+parked 队列 = `<workspace>/parked.md`，**append-only**。这既是 fail-soft 的落点，也是 HaaS 的正确接口——**人不是被同步阻塞调用的服务，是消息队列的消费者**。
+
+### 不可委派裁决清单（遇到即 park，绝不自行裁断）
+
+删除/重命名公开 API、依赖 major 升级、CI/构建配置改动、DB schema 与数据迁移、安全与凭据相关文件、任何不可逆操作。
+
+> `--fullauto` 不是"火力全开"，是"火力全开但有几类目标打不了"。
+
+### 运行形态
+
+```bash
+claude -p --permission-mode dontAsk --max-budget-usd <N> --max-turns <M>
+```
+
+- `-p`（headless）+ `--permission-mode dontAsk` = 永不提示；未命中 allow 的一律**拒绝**（确定性 fail-closed）
+- `--max-budget-usd` 是唯一的内置硬预算闸，且**仅 print 模式可用**
+- **禁用 `--dangerously-skip-permissions`**——它把权限层整个摘掉，本节所有闸当场作废
+- **禁用 `--restricted`**——它会**忽略 user/project/local settings**，把你装的 hook 一并关掉（2.1.251 `claude --help` 原文：ignores user, project and local settings files）
+- **未实测**：本机只验到这四个 flag 被 CLI 参数解析接受，没有真跑过一次无人值守会话。把它当配方骨架，不要当已验证的配方。
+
+### 诚实边界清单（不许省，不许软化）
+
+一份夸大的保险清单比没有清单更危险——它会替你做你本该自己做的判断。
+
+**已覆盖的边界：**
+
+- `git push --no-verify` 能绕过 pre-push hook。hook 是绊线，不是墙。
+- secret scan 的范围（实测）：preflight/audit 的 `secrets` 项扫**工作区已跟踪文件**——密钥提交后再从工作区删掉，它立刻报 OK，而密钥还在历史里；pre-push hook 扫的是**被推 ref 的树**（"工作区删了但没提交"的那种它看得见，工作区扫描看不见）。两者都不扫 git 历史——"提交过、又用一个提交把它删掉"的密钥照样推得出去（M2 补）。
+- Claude Code 的 PreToolUse hook 在异常时会 **fail open**（M2 的 killswitch 必须自行处理）。
+- Windows 上权限 deny 规则可能整体失效（issue #55674，M2 实测）。
+- 会话进程能读到自己环境里的 token——scoped PAT 的价值是"读到了也只能推那一个 fork"。
+- **mirror 在仓库外 ≠ 改不动。** `git remote -v` 直接打印 mirror 的绝对路径，会话删它和删别的目录一样容易。audit 的 `mirror-synced` 买到的是**检测**，不是**阻止**。
+
+**结构性边界（这一组更重要，因为它不可能被后续里程碑修掉）：**
+
+- **作用域边界**：全套保险只覆盖 `$repo_root`。工作区之外——整块磁盘、其他项目、`~/.ssh`、浏览器 profile——**没有任何一层在管**。本机 C:/D: 均已 96%+ 占满，一次"顺手清理磁盘"就落在全部防护之外。
+- **提示注入**：每一层都假设 *AI 在努力做对的事，只是可能失误*。没有任何一层假设"AI 被第三方指示"。而 `--fullauto` 的字面意思就是无人值守地读外部内容（依赖 README、报错信息、issue、网页）。人在场时注入表现为"AI 突然要做怪事"，你一眼喊停；无人值守时没有那一眼。
+- **备份防丢，不防外泄**：全套备份可以完好无损，而代码已经通过网络走了前门。网络出口是本设计里唯一**没有真正设防**的维度。
+- **机械门验流程，不验对错**：preflight 13 项 + audit 8 项查的全是"过程走对了吗"。**没有一项能查**"测试全绿但测的是错的东西"、"10 个任务做的是同一个错误的 10 种变体"、"需求实现了但实现的是 AI 理解的那个需求"。而且机械门只能检测**减少**（删文件、删断言——实测：删掉一行 `assert_eq` 会让 audit 报 FAIL），检测不了**从未真正存在**——AI 新写的空洞测试（`assert_eq 1 1`）没有任何机械检查能发现。
+- **虚假信心**：audit 打印一屏 OK（8 行），人会扫一眼就 merge，而不再看 diff。**用一次真实的检查，换了一次机械的、覆盖更窄的检查。** 这种失败的伤害发生在早上，由人自己完成。
+
+> 一句话：这套保险保证"你不会失去已有的东西"，不保证"你会得到想要的东西"。别让前者的绿色，替后者的判断签字。
+
+---
+
 ## 阶段③ 最终全分支 review
 
 - `review-package <计划> <MERGE_BASE> <HEAD>`（MERGE_BASE = 分支起点）→ 派 **opus** code-reviewer，带 ledger 的 deferred-minor/parked 清单做 triage（必须修/留下一里程碑/弃三档）
@@ -170,6 +258,8 @@ task-brief → 派 implementer(N) → 【立即派 implementer(N+1)，同时】�
 8. **workspace 脚本从仓库根调用**——在 scripts 目录里 cd 会导致 workspace 解析错位
 9. **wave 逃逸舱不放宽**——"越界改一个文件而已"是波内打架的头号入口，报告 + 等裁决，不走逃逸舱
 10. **打架率必须实测并记 ledger**——"这波肯定不打架"是预测不是事实；p 值决定下波放宽还是回退
+11. **`--fullauto` 必须先过 preflight**——任何一条 FAIL 都不许开工，不许"先跑起来看看"
+12. **`--fullauto` 下遇到不可委派裁决清单上的事项**——park 掉继续，绝不自行裁断
 
 ## 与相邻技能的关系
 

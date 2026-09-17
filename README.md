@@ -34,6 +34,68 @@ SDD 把「大计划 + 多任务 + 跨会话」的中大型开发变成流水线�
 
 wave/worktree 的并行纪律与打架率自适应详见 SKILL.md——**默认 pipeline，wave 第一波小试 2-3 任务，实测打架率 p 再放宽，p 高回退**。
 
+## Unattended mode（`--fullauto`）
+
+`/SDD pipeline --fullauto` / `/SDD wave --fullauto` = 无人值守整夜开发。它不是"更放手的开关"，而是**加一整套外部约束**：并行单元与防冲突机制沿用 pipeline/wave，只加三道闸。
+
+```
+prepare（会话前，人跑）→ preflight（会话前，AI 跑）→ [无人值守会话] → audit（会话后，人跑）
+```
+
+| 闸 | 命令 | 退出码 |
+|---|---|---|
+| prepare | `bash scripts/sdd-fullauto-prepare [--repo DIR] [--label LABEL]` | 0 通过；非 0 = 灾备没建成（bundle/演练/锁 origin 任一失败），不许开工 |
+| preflight | `bash scripts/sdd-fullauto-preflight [--repo DIR]` | 0 全过；9 任一 FAIL → **拒绝开工**；2 用法 |
+| audit | `bash scripts/sdd-fullauto-audit <base_sha> [--repo DIR] [--tasks N]` | 0 全绿（`base_sha` = 会话开始前的 HEAD）；10 有 FAIL；2 用法 |
+
+三条闸都会打印 `<OK|FAIL> <check-id> <详情>` 单行清单：preflight 13 项、audit 8 项。**audit 在读晨报之前跑**——晨报是 AI 的自述，脚本才是证据；两者矛盾时信脚本。
+
+**依赖**：纯 bash + git（grep/tar/stat 等 POSIX 工具）。**不需要 Python，也不需要 jq**，无第三方依赖。
+
+**产物路径（双 tier，无条件双写）**：
+
+| 内容 | 路径 |
+|---|---|
+| T1 离盘 tier（基目录需先存在；移动盘不在位只警告，不报错） | `E:\SDD-backups\<repo>\` |
+| T2 兜底 tier（恒写） | `D:\SDD-backups-fallback\<repo>\` |
+| 全 refs 备份 | `<tier>\<label>.bundle`（label 形如 `20260918-003822`） |
+| 未提交改动快照（仅 T2） | `<tier2>\<label>.wip.patch`、`<label>.untracked.tar`、`<label>.untracked.list` |
+| 持续镜像（每次 commit 后自动推，remote 名 `backup-t1` / `backup-t2`） | `<tier>\<repo>.git`（bare） |
+| origin push URL 原值档案 | `<tier2>\origin-push-url.bak` |
+| 镜像失败留痕（tier 不可用时退到 `<git-dir>\sdd-fullauto-mirror-errors.log`） | `<tier>\mirror-errors.log` |
+
+`prepare` 会把 origin 的 push URL 锁成 `DISABLED`（无人值守的一夜推不上公开上游）。复原：
+
+```bash
+git remote set-url --push origin "$(cat '/d/SDD-backups-fallback/<repo>/origin-push-url.bak')"
+```
+
+路径与新鲜度阈值可用环境变量覆盖：`SDD_FULLAUTO_TIER1`、`SDD_FULLAUTO_TIER2`、`SDD_FULLAUTO_MAX_AGE`（preflight 默认 3600 秒、audit 默认 86400 秒）。
+
+**运行形态（未实测）**：
+
+```bash
+claude -p --permission-mode dontAsk --max-budget-usd <N> --max-turns <M>
+```
+
+只验证到这四个 flag 被 Claude Code 2.1.251 的参数解析接受（`--max-turns` 是隐藏选项，`claude --help` 不列它但传值可用），**没有真跑过一次无人值守会话**——当配方骨架用。**禁用** `--dangerously-skip-permissions`（摘掉权限层）与 `--restricted`（会忽略 user/project/local settings，把你装的 hook 一并关掉）。
+
+GitHub fork 隔离层在 M2（`prepare` 不建 fork 也不建 PAT——GitHub 没有建 fine-grained PAT 的 API）；M1 交付的是本地双 tier 灾备 + 两道 hook。
+
+**诚实边界（一份夸大的保险清单比没有清单更危险）**
+
+已覆盖的边界：`git push --no-verify` 能绕过 pre-push hook（绊线，不是墙）；preflight/audit 的 `secrets` 项只扫**工作区已跟踪文件**——密钥提交后再从工作区删掉，它立刻报 OK，而密钥还在历史里；pre-push 扫的是**被推 ref 的树**（"工作区删了但没提交"的那种它看得见），两者都不扫 git 历史（M2）；PreToolUse hook 异常时会 fail open（M2 的 killswitch 需自行处理）；Windows 上权限 deny 规则可能整体失效（issue #55674，M2 实测）；会话进程读得到自己环境里的 token（scoped PAT 的价值是"读到了也只能推那一个 fork"）；**mirror 在仓库外 ≠ 改不动**——`git remote -v` 打印 mirror 绝对路径，删它和删别的目录一样容易，`mirror-synced` 买到的是**检测**不是**阻止**。
+
+结构性边界（后续里程碑也修不掉）：
+
+- **作用域边界**：全套保险只覆盖 `$repo_root`。工作区之外——整块磁盘、其他项目、`~/.ssh`、浏览器 profile——**没有任何一层在管**。本机 C:/D: 均已 96%+ 占满，一次"顺手清理磁盘"就落在全部防护之外。
+- **提示注入**：每一层都假设 *AI 在努力做对的事，只是可能失误*；没有一层假设"AI 被第三方指示"。而 `--fullauto` 的字面意思就是无人值守地读外部内容（依赖 README、报错信息、issue、网页）。人在场时注入表现为"AI 突然要做怪事"，你一眼喊停；无人值守时没有那一眼。
+- **备份防丢，不防外泄**：备份可以完好无损，而代码已经通过网络走了前门。网络出口是本设计里唯一**没有真正设防**的维度。
+- **机械门验流程，不验对错**：preflight 13 项 + audit 8 项查的全是"过程走对了吗"。**没有一项能查**"测试全绿但测的是错的东西"、"10 个任务做的是同一个错误的 10 种变体"、"需求实现了但实现的是 AI 理解的那个需求"。机械门只能检测**减少**（删文件、删断言），检测不了**从未真正存在**——AI 新写的空洞测试（`assert_eq 1 1`）没有任何机械检查能发现。
+- **虚假信心**：audit 打印一屏 OK，人会扫一眼就 merge，而不再看 diff。**用一次真实的检查，换了一次机械的、覆盖更窄的检查。**
+
+> 这套保险保证"你不会失去已有的东西"，不保证"你会得到想要的东西"。别让前者的绿色，替后者的判断签字。
+
 ## 核心机制
 
 ### 阶段① 写计划（质量决定一切）
