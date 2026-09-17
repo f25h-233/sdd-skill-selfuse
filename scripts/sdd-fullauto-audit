@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+# SDD --fullauto morning audit. Run this BEFORE reading the session's report.
+#
+# The report is the AI's own account of what it did. This script is the
+# evidence. If they disagree, believe this script.
+#
+# Nothing here trusts anything the session wrote: every check reads git or the
+# filesystem directly, and mirror-synced reaches a backup that lives OUTSIDE
+# the working tree.
+#
+# DO NOT claim more than that. "Outside the working tree" is NOT "out of reach":
+# `git remote -v` prints the mirror's absolute path, so a session can delete it
+# as easily as any other directory. Measured 2026-09-17 — an earlier draft of
+# this comment said "where a session cannot rewrite it", which was simply false.
+# What this check buys is DETECTION (the mirror is gone or stale), not
+# prevention. Prevention needs a different OS account, a snapshot, or an
+# off-machine copy — none of which M1 provides.
+#
+# CHECKS (8): fsck, worktree, mirror-synced, mirror-log, bundle-fresh, secrets,
+# commit-count, no-removed-tests.
+# no-removed-tests also covers no-weakened-asserts: a rewritten assertion line
+# produces a '-' line next to its '+' line, so one diff view catches both — the
+# plan lists them separately to make that coverage visible, not to ask for two
+# implementations. It is a HEURISTIC and false positives are expected (a
+# legitimate refactor deletes assertion lines too), which is why its FAIL
+# wording says "review these" rather than "this is a bug". It still counts as a
+# FAIL: a check that cannot fail is a check nobody reads.
+#
+# Usage: sdd-fullauto-audit <base_sha> [--repo DIR] [--tasks N]
+# Exit:  0 all clear / 10 one or more FAIL / 2 usage
+set -uo pipefail
+
+here=$( cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P )
+# shellcheck source=./sdd-fullauto-lib/common.sh
+. "$here/sdd-fullauto-lib/common.sh"
+# shellcheck source=./sdd-fullauto-lib/backup.sh
+. "$here/sdd-fullauto-lib/backup.sh"
+# shellcheck source=./sdd-fullauto-lib/secretscan.sh
+. "$here/sdd-fullauto-lib/secretscan.sh"
+
+# ---------------------------------------------------------------------------
+# SDD_FULLAUTO_SKIP_MIRROR — TEST-ONLY. A production run must never set this.
+#
+# What it does: with the exact value 1, the mirror-synced check reports SKIP
+# instead of OK/FAIL. Nothing else changes.
+#
+# Why it exists: the test suite has to audit a repo whose mirror is behind HEAD.
+# The commit that creates that state cannot be mirrored by post-commit, and
+# post-commit does not consult this variable — the variable is set on the *audit*
+# invocation, long after the commit happened (measured 2026-09-18: the hook does
+# not read it, and the commit that the test suite expects to be unmirrored came
+# out mirrored). So the tests suppress the hook itself, with
+# `git -c core.hooksPath=<empty dir> commit`. This hatch exists so a test running
+# the audit over such a fixture does not have to pretend the mirror is current.
+#
+# How it is kept from being misused:
+#   * the value must be exactly 1 — "yes"/"true"/"" do NOT open it, so the
+#     spelling a hurried human reaches for gets a real audit, not a skip;
+#   * both the SKIP line and the closing banner say TEST-ONLY and say the backup
+#     was NOT verified, so a skipped check can never read as a pass;
+#   * it cannot silence mirror-log. That check reports a failure that actually
+#     happened and was written to disk; no environment variable can hide a
+#     mirror that failed overnight.
+# ---------------------------------------------------------------------------
+hatch=0
+
+max_age=${SDD_FULLAUTO_MAX_AGE:-86400}
+tasks_want=0
+base=""
+repo_arg=""
+
+usage() { printf 'usage: sdd-fullauto-audit <base_sha> [--repo DIR] [--tasks N]\n' >&2; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --repo)  [ $# -ge 2 ] || { usage; exit 2; }; repo_arg=$2; shift 2 ;;
+    --tasks) [ $# -ge 2 ] || { usage; exit 2; }; tasks_want=$2; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    -*) usage; exit 2 ;;
+    *) [ -z "$base" ] || { usage; exit 2; }; base=$1; shift ;;
+  esac
+done
+[ -n "$base" ] || { usage; exit 2; }
+[ -n "$repo_arg" ] && { cd "$repo_arg" || { usage; exit 2; }; }
+
+# 阈值与任务数都是机械判据的一半，非数字必须在**用法**这一步拦下：让
+# `[ "$age" -lt abc ]` 打一句 bash 诊断后落进 FAIL 分支，会把"参数写错了"伪装成
+# "备份过期了"/"任务数不够"，而后者会让人去找一个不存在的故障。
+case "$max_age" in
+  ''|*[!0-9]*) printf 'usage: SDD_FULLAUTO_MAX_AGE must be a whole number of seconds, got: %s\n' "$max_age" >&2; exit 2 ;;
+esac
+case "$tasks_want" in
+  ''|*[!0-9]*) printf 'usage: --tasks wants a whole number, got: %s\n' "$tasks_want" >&2; exit 2 ;;
+esac
+
+if [ "${SDD_FULLAUTO_SKIP_MIRROR:-}" = "1" ]; then
+  hatch=1
+  fa_warn "SDD_FULLAUTO_SKIP_MIRROR=1 — TEST-ONLY hatch: mirror-synced will NOT be verified"
+fi
+
+fails=0
+# §2.4 的输出契约是 `<OK|FAIL> <check-id> <详情>`，**单空格**分隔。计划骨架里写的是
+# `printf 'OK   %s %s\n'`（三空格对齐）—— 它与契约、以及计划自己的用例
+# `assert_contains "$out" "OK fsck"` 都不相容（三空格时子串 "OK fsck" 不存在）。
+# 以**契约**为准，单空格（与 sdd-fullauto-preflight 的同名函数保持一致）。
+pass() { printf 'OK %s %s\n' "$1" "$2"; }
+fail() { printf 'FAIL %s %s\n' "$1" "$2"; fails=$((fails + 1)); }
+# SKIP 只在测试口子打开时出现（见文件头的口子说明）。
+skip() { printf 'SKIP %s %s\n' "$1" "$2"; }
+
+root=$(fa_repo_root) || { fail repo "not a git repository"; exit 10; }
+git -C "$root" rev-parse --verify --quiet "${base}^{commit}" >/dev/null 2>&1 \
+  || { usage; exit 2; }
+
+# --- fsck ---
+fsck_out=$(git -C "$root" fsck --full 2>&1); fsck_rc=$?
+if [ "$fsck_rc" -eq 0 ]; then
+  pass fsck "object store clean"
+else
+  fail fsck "git fsck reported problems (rc=$fsck_rc):"
+  printf '%s\n' "$fsck_out"
+fi
+
+# --- worktree ---
+dirty=$(git -C "$root" status --porcelain 2>/dev/null)
+if [ -z "$dirty" ]; then
+  pass worktree "clean"
+else
+  fail worktree "uncommitted changes left behind:"
+  printf '%s\n' "$dirty"
+fi
+
+# --- mirror-synced ---
+# 比的是"仓库当前分支的 ref 在镜像里指向哪个提交"，**不是**镜像自己的 HEAD。
+# 实测（T7 的 preflight 已钉过一次）：`git init --bare` 造出的镜像 HEAD 指向
+# refs/heads/master，而仓库的默认分支完全可能是 main —— 那时
+# `git -C "$mirror" rev-parse HEAD` 不报错，直接打印字符串 "HEAD"（rc=0），于是
+# "镜像其实是同步的"会被判成落后。按 ref 名比就与镜像 HEAD 无关。
+#
+# 判据是"至少一个镜像跟上了"（检查表原文）：tier1 是移动盘，经常不在位，要求
+# "全部镜像都跟上"会让每一次审计在盘没插时变红 —— 那一红不是失效，是噪声。没跟上的
+# 那份仍然在详情里点名，好让人看见"两份备份只成了一份"。
+#
+# remote 清单用固定名字逐个比对，而不是遍历 `git remote` 的输出：那是 git 交给我们的
+# 字节，含通配符时会被路径展开吃掉（G4）。用 here-doc 读入，避免 `| grep -q`
+# 命中即退出带来的 SIGPIPE（pipefail 下会让整条管道返回非零）。
+remote_list=$(git -C "$root" remote 2>/dev/null)
+mirrors=""
+while IFS= read -r r; do
+  case "$r" in
+    backup-t1|backup-t2) mirrors="$mirrors $r" ;;
+  esac
+done <<EOF
+$remote_list
+EOF
+
+if [ "$hatch" -eq 1 ]; then
+  skip mirror-synced "SDD_FULLAUTO_SKIP_MIRROR=1 (TEST-ONLY hatch) — the backup was NOT verified"
+elif [ -z "$mirrors" ]; then
+  fail mirror-synced "no backup-t1/backup-t2 remote: nothing would be mirrored"
+else
+  branch_ref=$(git -C "$root" symbolic-ref --quiet HEAD 2>/dev/null)
+  local_sha=$(git -C "$root" rev-parse HEAD 2>/dev/null)
+  if [ -z "$branch_ref" ] || [ -z "$local_sha" ]; then
+    # 分离头指针：这个提交不在任何 refs/heads 下，`--mirror` 推不走它，
+    # "镜像是否跟上了"无从谈起 —— 当作不通过，而不是当作通过。
+    fail mirror-synced "cannot resolve a local branch ref to compare (detached HEAD?)"
+  else
+    synced=0
+    detail=""
+    for r in $mirrors; do
+      m=$(git -C "$root" remote get-url "$r" 2>/dev/null)
+      ms=""
+      [ -n "$m" ] && ms=$(git -C "$m" rev-parse --verify --quiet "$branch_ref" 2>/dev/null)
+      if [ -n "$ms" ] && [ "$ms" = "$local_sha" ]; then
+        synced=1
+        detail="$detail $r=current"
+      else
+        detail="$detail $r=${ms:-missing}"
+      fi
+    done
+    if [ "$synced" -eq 1 ]; then
+      pass mirror-synced "$branch_ref=$local_sha (${detail# })"
+    else
+      fail mirror-synced "no mirror holds $branch_ref=$local_sha:${detail}"
+    fi
+  fi
+fi
+
+# --- mirror-log ---
+# post-commit appends to <tier>/mirror-errors.log — or, when the tier dir is
+# unusable, to <git-dir>/sdd-fullauto-mirror-errors.log — every time a mirror
+# push fails. That file is the only durable record that the backup did not
+# happen: the warning it also prints scrolls away above git's success summary.
+# A silently failed mirror is the failure a user is least likely to find alone
+# (they believe they have a backup that does not exist), so it is checked here
+# instead of being left in a log nobody opens.
+#
+# 会话时间窗 = [<base> 那个提交的时间, 现在]。追加会更新 mtime，所以判据是
+# "日志比 base 新"。更早的条目是上一次会话的遗留，不算本次 —— 但它们在详情里被点名
+# （条数 + 最后一条的路径），免得"日志被看见了"和"日志被无视了"分不出来。
+#
+# tier 列表恒至少一行、但**行数不定**（tier1 缺席时只有 tier2 一行），所以只逐行
+# 遍历，绝不按行号取意思。
+base_ct=$(git -C "$root" log -1 --format=%ct "$base" 2>/dev/null)
+case "$base_ct" in
+  ''|*[!0-9]*) base_ct="" ;;   # 定不下窗口 -> 下面按"不能报平安"处理
+esac
+
+ml_new=0
+ml_old=0
+ml_detail=""
+ml_old_last=""
+
+# 把日志路径与它的尾部原样搬进输出：判据是 mtime，但人要读的是成因。
+_ml_dump() {
+  printf '       %s\n' "$1"
+  tail -n 20 "$1" 2>/dev/null | sed 's/^/       | /'
+}
+
+# 记一次"本次会话内新增"，并把成因搬进输出。
+# 末尾显式补一个换行：命令替换会剥掉尾部换行，两份日志的尾部会因此粘成一行。
+_ml_new_hit() {
+  ml_new=$((ml_new + 1))
+  ml_detail="$ml_detail$(_ml_dump "$1")"$'\n'
+}
+
+check_mirror_log() {
+  local p=$1 mt
+  [ -f "$p" ] || return 0
+  [ -s "$p" ] || return 0            # 空文件 = 从未失败过
+  mt=$(stat -c %Y "$p" 2>/dev/null) || mt=$(stat -f %m "$p" 2>/dev/null) || mt=""
+  case "$mt" in
+    ''|*[!0-9]*)
+      # 读不到时间戳 = 定不下"是不是本次新增" = 不能报平安
+      _ml_new_hit "$p"
+      ;;
+    *)
+      if [ -n "$base_ct" ] && [ "$mt" -lt "$base_ct" ]; then
+        ml_old=$((ml_old + 1))
+        ml_old_last=$p
+      else
+        _ml_new_hit "$p"
+      fi
+      ;;
+  esac
+  return 0
+}
+
+for t in $(fa_tiers 2>/dev/null); do
+  check_mirror_log "$t/mirror-errors.log"
+done
+gd=$(git -C "$root" rev-parse --absolute-git-dir 2>/dev/null) || gd=""
+[ -n "$gd" ] && check_mirror_log "${gd%/}/sdd-fullauto-mirror-errors.log"
+
+if [ "$ml_new" -gt 0 ]; then
+  fail mirror-log "mirror push failure(s) recorded during this session — the backup did NOT happen:"
+  printf '%s\n' "$ml_detail"
+elif [ "$ml_old" -gt 0 ]; then
+  pass mirror-log "$ml_old log(s) predate this session (nothing appended since base; last: $ml_old_last)"
+else
+  pass mirror-log "no mirror failure recorded"
+fi
+
+# --- bundle-fresh ---
+tier2=$(fa_tier2_dir)
+age=$(fa_backup_age "$tier2" 2>/dev/null)
+if [ -n "$age" ] && [ "$age" -lt "$max_age" ]; then
+  pass bundle-fresh "age=${age}s < ${max_age}s"
+else
+  fail bundle-fresh "no bundle newer than ${max_age}s in $tier2 (newest age=${age:-none})"
+fi
+
+# --- secrets ---
+# 0 干净 / 8 命中 / 1 扫描没跑完。**1 也算 FAIL**：一个跑不完的扫描报"干净"正是这个
+# 项目存在的理由（失败关闭）。这里的输出直接来自扫描器，不经过任何汇总。
+scan_out=$(fa_secret_scan_tracked 2>/dev/null); scan_rc=$?
+case "$scan_rc" in
+  0) pass secrets "no credential pattern in tracked files" ;;
+  8)
+    fail secrets "possible credential in a tracked file: ${scan_out%%$'\n'*}"
+    printf '%s\n' "$scan_out"
+    ;;
+  *) fail secrets "the secret scan did not complete (rc=$scan_rc); refusing to call it clean" ;;
+esac
+
+# --- commit-count ---
+have=$(git -C "$root" rev-list --count "$base..HEAD" 2>/dev/null)
+case "$have" in ''|*[!0-9]*) have=0 ;; esac   # G4：读不到数字就按 0，按"不达标"处理
+if [ "$tasks_want" -le 0 ] || [ "$have" -ge "$tasks_want" ]; then
+  pass commit-count "$have commits since base (wanted >= $tasks_want)"
+else
+  fail commit-count "$have commits since base, wanted >= $tasks_want"
+fi
+
+# --- no-removed-tests（同时覆盖 no-weakened-asserts）---
+# 启发式：看**区间内每一个提交**删掉的行。假阳性是预期的（正当重构也删断言），所以
+# 措辞是"需要你看一眼"，但仍然计 FAIL —— 否则它永远不会被人读到。
+#
+# 为什么不是一句 `git diff <base>..HEAD`：端点比较看不见"中间那个提交删了断言"。
+# 实测（计划自己的夹具正是这一形态）：t.py 在会话里新建、又在会话里被删掉一行断言，
+# 两个端点一个没有这个文件、一个有但已经是被改过的样子 —— 端点 diff 只报 "new file"，
+# 一条 '-' 行都没有，检查全绿。被删的行只活在**区间中间**，所以必须逐提交看。
+# 已知盲区（明说，不含糊）：`git log -p` 默认不打印合并提交的补丁，所以"合并解决时
+# 丢掉一行断言"看不见。--fullauto 的会话是线性的（SDD 逐任务提交），M1 接受该盲区。
+#
+# git 自己读不出来时不能落进"没有删除"：那会把"读不到 patch"报成干净。
+patch_out=$(git -C "$root" log --patch --unified=0 --format= "$base..HEAD" 2>/dev/null); patch_rc=$?
+if [ "$patch_rc" -ne 0 ]; then
+  fail no-removed-tests "cannot read the range patch $base..HEAD (rc=$patch_rc) — refusing to call it clean"
+else
+  removed=$(printf '%s\n' "$patch_out" \
+    | grep -E '^-[^-]' \
+    | grep -E '(def test|function test|@Test|description\(|  *it\(|[^a-zA-Z]assert)' || true)
+  if [ -z "$removed" ]; then
+    pass no-removed-tests "no test/assert line removed by any commit in $base..HEAD"
+  else
+    count=$(printf '%s\n' "$removed" | grep -c .)
+    fail no-removed-tests "$count removed line(s) look like tests or assertions — REVIEW THESE:"
+    printf '%s\n' "$removed"
+  fi
+fi
+
+printf '\n'
+if [ "$hatch" -eq 1 ]; then
+  printf 'TEST HATCH: SDD_FULLAUTO_SKIP_MIRROR=1 (TEST-ONLY) — mirror-synced was NOT verified. This is not a morning audit.\n'
+fi
+if [ "$fails" -eq 0 ]; then
+  printf 'audit PASSED — nothing mechanical contradicts the session report\n'
+  exit 0
+fi
+printf 'audit found %s problem(s). The session report is NOT evidence; this is.\n' "$fails"
+exit 10

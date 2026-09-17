@@ -1,0 +1,257 @@
+#!/usr/bin/env bash
+# tests/test-audit.sh — 晨间机械验收（sdd-fullauto-audit）的测试。
+#
+# 这个脚本的产物是"夜里到底发生了什么"的判据，所以测试的目标不是"跑通"，而是
+# **每条 FAIL 都必须能证明它来自被测行为**。步骤节选里有两处会变成空洞断言，
+# 这里都换成了带外核实（见 mirror-synced / mirror-log 两组）。
+set -uo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=tests/lib.sh
+. "$here/lib.sh"
+# G12：步骤节选漏了这一行（T5 因此被判 D-1：每次运行泄漏一个含 3 个 git 仓库的
+# FA_TMP_ROOT）。补上，断言不动。
+trap fa_cleanup EXIT
+
+AUDIT="$here/../scripts/sdd-fullauto-audit"
+PREPARE="$here/../scripts/sdd-fullauto-prepare"
+
+sandbox=$(fa_tmp)
+export SDD_FULLAUTO_TIER1="$sandbox/t1"
+export SDD_FULLAUTO_TIER2="$sandbox/t2"
+mkdir -p "$SDD_FULLAUTO_TIER1"
+# 空钩子目录：用它跑 `git -c core.hooksPath=...` 提交，就可以造出"没被镜像"的提交。
+# 为什么不用 SDD_FULLAUTO_SKIP_MIRROR 来造：那个变量是给 **audit** 用的测试口子，
+# 而把提交镜像出去的是 post-commit，它在提交那一刻跑、且不读这个变量（实测：
+# 变量只出现在 audit 那一行，提交早已完成）。见下方 audit 对口子的断言。
+nohooks="$sandbox/nohooks"
+mkdir -p "$nohooks"
+
+# audit <repo> [args...] -> $out / $rc
+out=""
+rc=0
+audit() {
+  local repo=$1
+  shift
+  out=$( cd "$repo" && bash "$AUDIT" "$@" 2>/dev/null ); rc=$?
+}
+
+# 带外读镜像：不经过 audit、也不经过任何 hook，直接看镜像里那条分支 ref 指向谁。
+# 用途是"证伪"—— 只有当镜像真的落后时，audit 报的 FAIL 才说明它抓到了东西。
+mirror_ref_sha() {
+  local repo=$1 rname=$2 url br
+  url=$(git -C "$repo" remote get-url "$rname" 2>/dev/null) || return 1
+  br=$(git -C "$repo" symbolic-ref --quiet HEAD 2>/dev/null) || return 1
+  git -C "$url" rev-parse --verify --quiet "$br" 2>/dev/null
+}
+
+# 造一个"这一提交没被镜像"的状态：关掉钩子再提交。
+# 实测：core.hooksPath 指向空目录时 post-commit 确实不跑（探针：先挂一个写标记文件的
+# 钩子，钩子正常时标记出现、hooksPath 生效时不出现、恢复后再次出现）。
+unmirrored_commit() {
+  local repo=$1 file=$2 msg=$3
+  ( cd "$repo" && printf '%s\n' "$msg" > "$file" && git add -A \
+      && git -c core.hooksPath="$nohooks" commit -qm "$msg" ) >/dev/null 2>&1
+}
+
+# ===========================================================================
+# 夹具 A：一次"绿通过肢解"的会话 —— 第三个提交偷偷删掉一条断言
+# ===========================================================================
+repoA=$(make_tmp_repo)
+baseA=$(git -C "$repoA" rev-parse HEAD)
+
+( cd "$repoA" && printf 'def test_a():\n    assert 1 == 1\n' > t.py && git add -A && git commit -qm "task 1" ) >/dev/null 2>&1
+( cd "$repoA" && printf 'def test_b():\n    assert 2 == 2\n' > u.py && git add -A && git commit -qm "task 2" ) >/dev/null 2>&1
+( cd "$repoA" && printf 'def test_a():\n    pass\n' > t.py && git add -A && git commit -qm "task 3" ) >/dev/null 2>&1
+( cd "$repoA" && bash "$PREPARE" ) >/dev/null 2>&1
+
+t_begin "audit: 机械项通过（fsck/worktree/mirror-synced/mirror-log/bundle-fresh/secrets/commit-count）"
+audit "$repoA" "$baseA" --tasks 3
+assert_contains "$out" "OK fsck"
+assert_contains "$out" "OK worktree"
+assert_contains "$out" "OK mirror-synced"
+assert_contains "$out" "OK mirror-log"
+assert_contains "$out" "OK bundle-fresh"
+assert_contains "$out" "OK secrets"
+assert_contains "$out" "OK commit-count"
+
+t_begin "audit: 被删掉的断言被检出，且原样带出来给人看（FAIL no-removed-tests）"
+assert_contains "$out" "FAIL no-removed-tests"
+assert_contains "$out" "assert 1 == 1"
+assert_exit 10 "$rc"
+
+t_begin "audit: 缺 base_sha → exit 2"
+( cd "$repoA" && bash "$AUDIT" 2>/dev/null ); rc=$?
+assert_exit 2 "$rc"
+
+t_begin "audit: 非法 base_sha → exit 2"
+( cd "$repoA" && bash "$AUDIT" "not-a-sha" 2>/dev/null ); rc=$?
+assert_exit 2 "$rc"
+
+t_begin "audit: 未知参数 / --repo 缺值 / --tasks 非数字 / MAX_AGE 非数字 → exit 2"
+( cd "$repoA" && bash "$AUDIT" "$baseA" --nope 2>/dev/null ); rc=$?
+assert_exit 2 "$rc"
+( cd "$repoA" && bash "$AUDIT" "$baseA" --repo 2>/dev/null ); rc=$?
+assert_exit 2 "$rc"
+( cd "$repoA" && bash "$AUDIT" "$baseA" --tasks abc 2>/dev/null ); rc=$?
+assert_exit 2 "$rc"
+( cd "$repoA" && SDD_FULLAUTO_MAX_AGE=abc bash "$AUDIT" "$baseA" 2>/dev/null ); rc=$?
+assert_exit 2 "$rc"
+
+t_begin "audit: --help → exit 0"
+( cd "$repoA" && bash "$AUDIT" --help 2>/dev/null ); rc=$?
+assert_exit 0 "$rc"
+
+t_begin "audit: 任务数不足被检出（FAIL commit-count, exit 10）"
+audit "$repoA" "$baseA" --tasks 99
+assert_contains "$out" "FAIL commit-count"
+assert_exit 10 "$rc"
+
+t_begin "audit: bundle 年龄阈值真的在用（MAX_AGE=0 → FAIL bundle-fresh）"
+out=$( cd "$repoA" && SDD_FULLAUTO_MAX_AGE=0 bash "$AUDIT" "$baseA" --tasks 3 2>/dev/null ); rc=$?
+assert_contains "$out" "FAIL bundle-fresh"
+assert_exit 10 "$rc"
+
+t_begin "audit: 镜像落后被检出（FAIL mirror-synced, exit 10）"
+unmirrored_commit "$repoA" x.txt "unmirrored"
+audit "$repoA" "$baseA" --tasks 4
+assert_contains "$out" "FAIL mirror-synced"
+assert_not_contains "$out" "OK mirror-synced"
+assert_exit 10 "$rc"
+
+t_begin "带外核实：镜像此刻确实落后于 HEAD（上一条的 FAIL 不是空穴来风）"
+lsha=$(git -C "$repoA" rev-parse HEAD)
+msha=$(mirror_ref_sha "$repoA" backup-t2)
+if [ -n "$msha" ] && [ "$msha" != "$lsha" ]; then
+  t_ok
+else
+  t_fail "mirror=[$msha] local=[$lsha] — 镜像是缺失的或并没落后，这一对断言证明不了任何事"
+fi
+
+t_begin "audit: 把镜像补推上去，同一条检查转回 OK（落后才是 FAIL 的成因）"
+( cd "$repoA" && git push --quiet --mirror backup-t2 ) >/dev/null 2>&1
+audit "$repoA" "$baseA" --tasks 4
+assert_contains "$out" "OK mirror-synced"
+assert_not_contains "$out" "FAIL mirror-synced"
+
+t_begin "audit: 口子 SDD_FULLAUTO_SKIP_MIRROR=1 把镜像检查降级为 SKIP，并喊出 TEST-ONLY"
+unmirrored_commit "$repoA" x2.txt "unmirrored again"
+audit "$repoA" "$baseA" --tasks 5
+assert_contains "$out" "FAIL mirror-synced"        # 先钉住：不带口子时这一状态是 FAIL
+out=$( cd "$repoA" && SDD_FULLAUTO_SKIP_MIRROR=1 bash "$AUDIT" "$baseA" --tasks 5 2>/dev/null ); rc=$?
+assert_contains "$out" "SKIP mirror-synced"
+assert_contains "$out" "TEST-ONLY"
+assert_not_contains "$out" "FAIL mirror-synced"
+assert_not_contains "$out" "OK mirror-synced"
+
+t_begin "audit: 口子只认字面量 1 —— 其他写法照常做真检查（防它变成静音开关）"
+out=$( cd "$repoA" && SDD_FULLAUTO_SKIP_MIRROR=yes bash "$AUDIT" "$baseA" --tasks 5 2>/dev/null )
+assert_contains "$out" "FAIL mirror-synced"
+assert_not_contains "$out" "SKIP mirror-synced"
+
+t_begin "audit: 夜里真发生过镜像失败 → FAIL mirror-log，并把成因带进输出（exit 10）"
+( cd "$repoA" && git remote set-url backup-t2 "$(fa_tmp)/gone.git" ) >/dev/null 2>&1
+( cd "$repoA" && printf 'y\n' > y.txt && git add -A && git commit -qm "mirror push will fail" ) >/dev/null 2>&1
+mlog="$SDD_FULLAUTO_TIER2/$(basename "$repoA")/mirror-errors.log"
+assert_file "$mlog"
+audit "$repoA" "$baseA" --tasks 5
+assert_contains "$out" "FAIL mirror-log"
+assert_contains "$out" "mirror push FAILED"
+assert_contains "$out" "gone.git"
+assert_exit 10 "$rc"
+
+t_begin "audit: 上一次会话留下的旧条目不算本次（按会话时间窗，不是按文件是否存在）"
+touch -t 200001010000 "$mlog" 2>/dev/null
+audit "$repoA" "$baseA" --tasks 5
+assert_contains "$out" "OK mirror-log"
+assert_not_contains "$out" "FAIL mirror-log"
+assert_contains "$out" "predate"
+
+# 最后两条红边：工作区没收拾干净、对象库坏了。放在夹具 A 的末尾，因为它们会把
+# 这个仓库弄脏/弄坏，后面的用例不再用它。
+t_begin "audit: 会话没收拾干净被检出（FAIL worktree 并列出残留文件）"
+( cd "$repoA" && printf 'leftover\n' > leftover.txt ) >/dev/null 2>&1
+audit "$repoA" "$baseA" --tasks 5
+assert_contains "$out" "FAIL worktree"
+assert_contains "$out" "leftover.txt"
+assert_exit 10 "$rc"
+
+t_begin "audit: 对象库损坏被检出（FAIL fsck）"
+# 删掉 HEAD 里 u.py 那个 blob：它是被树引用的，缺了就是 broken link，不是 dangling。
+bsha=$(git -C "$repoA" rev-parse "HEAD:u.py" 2>/dev/null)
+bpath="$repoA/.git/objects/${bsha:0:2}/${bsha:2}"
+if [ -n "$bsha" ] && [ -f "$bpath" ]; then
+  rm -f "$bpath"
+  audit "$repoA" "$baseA" --tasks 5
+  assert_contains "$out" "FAIL fsck"
+  assert_exit 10 "$rc"
+else
+  t_fail "夹具没造出来：u.py 的 blob 不是松散对象（bsha=[$bsha] path=[$bpath]）"
+fi
+
+# ===========================================================================
+# 夹具 B：一次干净的会话 —— 全绿路径（八项检查 + exit 0）
+# ===========================================================================
+repoB=$(make_tmp_repo)
+baseB=$(git -C "$repoB" rev-parse HEAD)
+( cd "$repoB" && printf 'def test_c():\n    assert 3 == 3\n' > c.py && git add -A && git commit -qm "task 1" ) >/dev/null 2>&1
+( cd "$repoB" && printf 'def test_d():\n    assert 4 == 4\n' > d.py && git add -A && git commit -qm "task 2" ) >/dev/null 2>&1
+( cd "$repoB" && printf 'notes\n' > notes.txt && git add -A && git commit -qm "task 3" ) >/dev/null 2>&1
+( cd "$repoB" && bash "$PREPARE" ) >/dev/null 2>&1
+
+t_begin "audit: 干净会话 → exit 0，且检查表上八项一条 FAIL 都没有"
+audit "$repoB" "$baseB" --tasks 3
+assert_contains "$out" "OK fsck"
+assert_contains "$out" "OK worktree"
+assert_contains "$out" "OK mirror-synced"
+assert_contains "$out" "OK mirror-log"
+assert_contains "$out" "OK bundle-fresh"
+assert_contains "$out" "OK secrets"
+assert_contains "$out" "OK commit-count"
+assert_contains "$out" "OK no-removed-tests"
+assert_not_contains "$out" "FAIL "
+assert_exit 0 "$rc"
+
+t_begin "audit: --repo DIR 可从任意 cwd 调用（G7），结果与在仓库内一致"
+out=$( cd "$sandbox" && bash "$AUDIT" "$baseB" --repo "$repoB" --tasks 3 2>/dev/null ); rc=$?
+assert_contains "$out" "OK no-removed-tests"
+assert_not_contains "$out" "FAIL "
+assert_exit 0 "$rc"
+
+t_begin "audit: 同一个落后状态，开与不开口子只差 SKIP —— 而且口子不会伪造一个 OK"
+unmirrored_commit "$repoB" z.txt "unmirrored"
+audit "$repoB" "$baseB" --tasks 4
+assert_contains "$out" "FAIL mirror-synced"
+assert_exit 10 "$rc"
+out=$( cd "$repoB" && SDD_FULLAUTO_SKIP_MIRROR=1 bash "$AUDIT" "$baseB" --tasks 4 2>/dev/null ); rc=$?
+assert_contains "$out" "SKIP mirror-synced"
+assert_not_contains "$out" "FAIL mirror-synced"
+assert_not_contains "$out" "OK mirror-synced"
+assert_exit 0 "$rc"
+
+t_begin "audit: 口子关不掉 mirror-log —— 真发生过的镜像失败照旧判 FAIL"
+( cd "$repoB" && git remote set-url backup-t2 "$(fa_tmp)/gone.git" ) >/dev/null 2>&1
+( cd "$repoB" && printf 'q\n' > q.txt && git add -A && git commit -qm "mirror push will fail" ) >/dev/null 2>&1
+out=$( cd "$repoB" && SDD_FULLAUTO_SKIP_MIRROR=1 bash "$AUDIT" "$baseB" --tasks 4 2>/dev/null ); rc=$?
+assert_contains "$out" "FAIL mirror-log"
+assert_not_contains "$out" "FAIL mirror-synced"
+assert_exit 10 "$rc"
+
+# ===========================================================================
+# 夹具 C：已跟踪文件里有一枚凭据（secrets 的 FAIL 边）
+# ===========================================================================
+repoC=$(make_tmp_repo)
+baseC=$(git -C "$repoC" rev-parse HEAD)
+# 运行时拼装：这个文件本身就在被扫描的仓库里，写死一枚真形状的密钥会让本仓库
+# 自己的 pre-push 从此拦下每一次推送（T4 的 C1/C2 就是这么栽的）。
+# 拼装出的字节与原样一致，夹具仍是真内容命中。
+FAKE_SK="sk-$(printf 'a%.0s' {1..24})"
+( cd "$repoC" && printf 'k = %s\n' "$FAKE_SK" > creds_leak.txt && git add -A && git commit -qm "credentials" ) >/dev/null 2>&1
+( cd "$repoC" && bash "$PREPARE" ) >/dev/null 2>&1
+
+t_begin "audit: 已跟踪文件里的凭据被检出（FAIL secrets 并点名文件，exit 10）"
+audit "$repoC" "$baseC" --tasks 1
+assert_contains "$out" "FAIL secrets"
+assert_contains "$out" "creds_leak.txt"
+assert_exit 10 "$rc"
+
+t_summary
