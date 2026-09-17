@@ -6,20 +6,26 @@
 FA_TEST_PASS=0
 FA_TEST_FAIL=0
 FA_TEST_CASE=""
-FA_TMP=()
 
-# G12：临时目录一律登记，由 trap fa_cleanup EXIT 收尾，防测试残留。
+# G12：所有临时目录都建在 FA_TMP_ROOT 之下，由 trap fa_cleanup EXIT 一次 rm -rf 收尾。
+# 顶层赋值（而不是在 fa_tmp 里 append）是这里的要害：lib.sh 是被 source 的，
+# 顶层在**调用方** shell 里执行；而每个调用点都是 $(fa_tmp) —— 命令替换会开子
+# shell，Append 到数组的那一步在那里就丢了，于是 trap 醒来时列表恒为空，什么都
+# 删不掉（F-1：实测每跑一次泄漏 3 个 /tmp/tmp.* git 仓库）。
+# 一个 mktemp + 一条 rm -rf，比"登记表"少一个会自我失效的环节。
+FA_TMP_ROOT=$(mktemp -d)
+
 fa_cleanup() {
-  if [ "${#FA_TMP[@]}" -gt 0 ]; then
-    rm -rf "${FA_TMP[@]}"
+  if [ -n "${FA_TMP_ROOT:-}" ]; then
+    rm -rf "$FA_TMP_ROOT"
   fi
   return 0
 }
 
+# 契约不变：stdout 打印一个路径，且该路径是一个真实存在的空目录。
 fa_tmp() {
   local d
-  d=$(mktemp -d)
-  FA_TMP+=("$d")
+  d=$(mktemp -d "$FA_TMP_ROOT/tmp.XXXXXX")
   printf '%s\n' "$d"
 }
 
