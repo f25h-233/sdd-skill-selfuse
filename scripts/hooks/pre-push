@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# SDD --fullauto: refuse to push anything that looks like a credential.
+# Installed by sdd-fullauto-prepare.
+#
+# FAIL-CLOSED BY DESIGN: any error path denies the push. Blocking a push is
+# recoverable; leaking a credential is not. The message always names which
+# kind of failure it was, so this is not mistaken for a false positive.
+#
+# NOT A HARD BOUNDARY: `git push --no-verify` bypasses this entirely. It is a
+# tripwire that leaves evidence in the transcript, not a wall.
+#
+# stdin protocol (verified on this machine): one line per ref,
+#   <local_ref> <local_sha> <remote_ref> <remote_sha>
+set -uo pipefail
+
+lib="__SDD_LIB_DIR__"
+if [ ! -d "$lib" ]; then
+  printf '[sdd-fullauto] pre-push DENIED (fail-closed): lib dir missing: %s\n' "$lib" >&2
+  printf '[sdd-fullauto] fix by re-running sdd-fullauto-prepare, or bypass with: git push --no-verify\n' >&2
+  exit 1
+fi
+# shellcheck source=/dev/null
+. "$lib/common.sh"
+# shellcheck source=/dev/null
+. "$lib/secretscan.sh"
+
+# 先读完 stdin，再决定要不要扫。
+has_content=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ -n "${local_sha:-}" ] || continue
+  case "$local_sha" in
+    0000000000000000000000000000000000000000) continue ;;   # 删除分支
+  esac
+  has_content=1
+done
+[ "$has_content" -eq 1 ] || exit 0
+
+root=$(fa_repo_root) || {
+  printf '[sdd-fullauto] pre-push DENIED (fail-closed): cannot resolve repo root\n' >&2
+  exit 1
+}
+
+out=$( cd "$root" && fa_secret_scan_tracked 2>/dev/null )
+rc=$?
+
+if [ "$rc" -eq 0 ]; then
+  exit 0
+fi
+
+if [ "$rc" -eq 8 ]; then
+  printf '[sdd-fullauto] pre-push BLOCKED: possible credential in tracked files\n' >&2
+  printf '%s\n' "$out" >&2
+  printf '[sdd-fullauto] remove it from the commit, or allow-list via FA_SECRETSCAN_IGNORE\n' >&2
+  exit 1
+fi
+
+printf '[sdd-fullauto] pre-push DENIED (fail-closed): scanner failed with rc=%s\n' "$rc" >&2
+printf '[sdd-fullauto] bypass (leaves evidence): git push --no-verify\n' >&2
+exit 1

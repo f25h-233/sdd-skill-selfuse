@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# SDD --fullauto: mirror every commit to the configured backup tiers.
+# Installed by sdd-fullauto-prepare. Do NOT edit the installed copy — edit
+# scripts/hooks/post-commit in the sdd-skill repo and re-run prepare.
+set -uo pipefail
+
+lib="__SDD_LIB_DIR__"
+[ -d "$lib" ] || { printf '[sdd-fullauto] post-commit: lib dir missing: %s\n' "$lib" >&2; exit 0; }
+# shellcheck source=/dev/null
+. "$lib/common.sh"
+
+# post-commit 的退出码不影响提交结果，所以这里永不阻塞 —— 只把失败喊出来。
+remotes=$(git remote 2>/dev/null | grep -E '^backup-t[12]$' || true)
+if [ -z "$remotes" ]; then
+  fa_warn "no backup remote configured; this commit is NOT mirrored"
+  exit 0
+fi
+
+for r in $remotes; do
+  if git push --quiet --mirror "$r" >/dev/null 2>&1; then
+    fa_log "mirrored -> $r"
+  else
+    fa_warn "mirror push FAILED -> $r"
+  fi
+done
+exit 0
