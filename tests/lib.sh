@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Assertion + fixture helpers for the SDD --fullauto suite.
+# Sourced by tests/test-*.sh; not runnable on its own.
+# shellcheck shell=bash
+
+FA_TEST_PASS=0
+FA_TEST_FAIL=0
+FA_TEST_CASE=""
+FA_TMP=()
+
+# G12：临时目录一律登记，由 trap fa_cleanup EXIT 收尾，防测试残留。
+fa_cleanup() {
+  if [ "${#FA_TMP[@]}" -gt 0 ]; then
+    rm -rf "${FA_TMP[@]}"
+  fi
+  return 0
+}
+
+fa_tmp() {
+  local d
+  d=$(mktemp -d)
+  FA_TMP+=("$d")
+  printf '%s\n' "$d"
+}
+
+# 建一个一次性 git 仓库并返回**归一化**路径（G5：必须与 fa_repo_root 可比）。
+# 全程用子 shell + cd，避免依赖 `git -C` 对 POSIX 路径的翻译行为。
+make_tmp_repo() {
+  local d
+  d=$(fa_tmp)
+  (
+    cd "$d" || exit 1
+    git init -q
+    git config user.email "sdd-test@example.com"
+    git config user.name  "sdd-test"
+    git config commit.gpgsign false
+    printf 'seed\n' > seed.txt
+    git add -A
+    git commit -qm "seed"
+  ) >/dev/null 2>&1
+  ( cd "$d" && pwd -P )
+}
+
+t_begin() { FA_TEST_CASE="$1"; }
+
+t_ok() {
+  FA_TEST_PASS=$((FA_TEST_PASS + 1))
+  printf '  ok   %s\n' "$FA_TEST_CASE"
+}
+
+t_fail() {
+  FA_TEST_FAIL=$((FA_TEST_FAIL + 1))
+  printf '  FAIL %s\n' "$FA_TEST_CASE"
+  printf '       %s\n' "$*" >&2
+}
+
+assert_eq() {
+  if [ "$1" = "$2" ]; then t_ok; else t_fail "expected [$2], got [$1]"; fi
+}
+
+assert_exit() {
+  if [ "$1" = "$2" ]; then t_ok; else t_fail "expected exit $1, got $2"; fi
+}
+
+assert_contains() {
+  case "$1" in
+    *"$2"*) t_ok ;;
+    *) t_fail "missing [$2] in: $1" ;;
+  esac
+}
+
+assert_not_contains() {
+  case "$1" in
+    *"$2"*) t_fail "unexpected [$2] in: $1" ;;
+    *) t_ok ;;
+  esac
+}
+
+assert_file() {
+  if [ -f "$1" ]; then t_ok; else t_fail "file not found: $1"; fi
+}
+
+assert_no_file() {
+  if [ -e "$1" ]; then t_fail "file should not exist: $1"; else t_ok; fi
+}
+
+t_summary() {
+  printf '  -- %s passed, %s failed --\n' "$FA_TEST_PASS" "$FA_TEST_FAIL"
+  if [ "$FA_TEST_FAIL" -eq 0 ]; then return 0; else return 1; fi
+}
