@@ -12,18 +12,46 @@
 #
 # RULES ARE VALIDATED BEFORE USE (_fa_secret_load_rules). A rules file that is
 # missing, holds no usable rule, carries an unknown kind:, an uncompilable ERE,
-# an interval brace that never closes, or a name glob that could never match a
-# basename, fails CLOSED with rc=1 and a diagnostic naming the line. A rule that
-# silently stops matching (typo, indented line, CRLF endings, unbalanced bracket,
-# `{20,` — which grep accepts as a literal) is exactly what this check exists to
-# stop: the scan would keep reporting "clean" while enforcing nothing.
+# a name glob that could never match a basename, or a `content:` pattern that
+# grep accepts but that can never match what it says (DEAD-RULE VALIDATION
+# below), fails CLOSED with rc=1 and a diagnostic naming the line. A rule that
+# silently stops matching is exactly what this check exists to stop: the scan
+# would keep reporting "clean" while enforcing nothing. The CRLF and indented
+# cases are the same family — a whole rules file that reads fine and enforces
+# nothing is worse than one that refuses to load.
+#
+# DEAD-RULE VALIDATION (_fa_secret_dead_rule) rejects three ERE constructs that
+# GNU grep ACCEPTS (exit 1, not the exit 2 the bulk compile check looks for)
+# while the rule means something other than what the author wrote:
+#   1. an unescaped `(?` — PCRE syntax, not ERE. `(?i)AKIA[0-9A-Z]{16}` matches
+#      the literal text `iAKIA...`, so a case-insensitive rule is dead for every
+#      real key: the scan reports clean and no diagnostic is printed.
+#   2. `\` + an ordinary letter — ERE has no `\d` / `\A` / `\p{L}` shorthand;
+#      grep drops the backslash and matches the letter, so `password\d+` silently
+#      becomes `passwordd+`. GNU's own extensions (\w \W \s \S \b \B \< \> \' \`)
+#      and \1 back-references are real constructs, stay legal, are not flagged.
+#   3. `*` `+` `?` (or an interval) with nothing to repeat — grep repeats the
+#      empty string, so the rule matches EVERY line and the gate blocks every
+#      push.
+# Escaped and bracketed text is skipped, so `\(?` (an optional literal paren),
+# `[(?]` and `ok\{brace` are not false-flagged: a validator that kills correct
+# rules is itself a reason to bypass the hook.
 #
 # NAME RULES ARE GLOBS MATCHED AGAINST THE BASENAME, not the whole path. In
 # `case`, * also matches /, so a path glob cannot tell "the keyword is in the
 # filename" from "the keyword is in a parent directory": whole-path matching
 # fired on docs/secrets.md and cookies/README.md, and an unanchored glob such as
 # id_rsa* could never match a file below the repository root at all. The rule set
-# anchors credential words to a basename plus a credential-ish extension.
+# anchors credential words to a basename plus a credential-ish extension, and
+# uses exact (wildcard-free) basenames for the standard extensionless credential
+# files — see secretscan.rules.
+#
+# `name!:` IS THE EXEMPTION KIND — same glob, same basename, but a match clears
+# the path instead of flagging it, independent of rule order. It exists because
+# a public key is not a secret and committing one is routine (dotfiles repos,
+# authorized_keys provisioning, CI keys): `*.pub` is exempt while `id_rsa` and
+# `id_ed25519` — the private halves — still block. Exemptions apply to name rules
+# only; content rules are unaffected.
 #
 # NON-REGULAR TRACKED PATHS (submodules/gitlinks, or paths absent from the
 # working tree) are NOT scanned and NOT silently passed: each one is named on
@@ -91,25 +119,52 @@ _fa_secret_skip() {
   return 1
 }
 
-# `content:` 里的 `{` 必须是闭合的区间量词（{m} / {m,} / {m,n}）。
+# 一条 `content:` 规则"看着能用、grep 也收下、却与作者本意不同"的三类写法。
+# 共同点：grep 退出码是 1（无匹配）而不是 2（编译失败），所以整体那次编译检查
+# 看不见它们，扫描一路报"干净"—— 这正是 C2 要根除的静默失效，且是它盖不住的
+# 那一类（`{20,` 是同一个家族的第四种，见下）：
 #
-# 为什么单独查这个：GNU grep 对"看着像区间量词、却少了右括号"的 `{` 不报错，按
-# 字面量处理 —— `sk-[A-Za-z0-9]{20,` 退出码是 1（无匹配）而不是 2（编译失败），
-# 所以上面那次整体编译检查看不见它。结果是这条规则永远匹配不上，扫描却一路报
-# "干净"：正是 C2 要根除的那种静默失效，也是这份文件里唯一一种"编译通过但规则
-# 必然失效"的写法。
+#   1) 未转义的 `(?` —— PCRE 扩展组的写法。ERE 里 `(` 开组、`?` 是量词，grep 把
+#      `(?i)AKIA` 读成"字面量 i 后跟 AKIA"，写"忽略大小写"的人得到一条死规则。
+#      `(?:` / `(?=` / `(?<` / `(?P<` 同理，全都不是 ERE 构造。
+#   2) `\` + 普通字母 —— ERE 没有 `\d` / `\A` / `\z` / `\p{L}` / `\Q` 这些简写，
+#      grep 丢掉反斜杠按字面量匹配（`\d` 就是 `d`），于是 `password\d+` 成了
+#      `passwordd+`，`\d{4}` 成了 `d{4}`。GNU 自己的扩展（\w \W \s \S \b \B
+#      \< \> \' \`）与 \1 反向引用是真构造函数，不在拒绝之列；标点转义（\. \-
+#      \/ \[ …）照旧合法。
+#   3) 没有东西可重复的 `*` `+` `?`（或紧跟其后的区间） —— grep 按"重复空串"
+#      处理，规则于是匹配**每一行**：一条写错的规则把闸门变成一堵墙，每次推送
+#      都被自己拦住，用户下一步就是 --no-verify。
+#   4) 紧跟数字或逗号、却没有右括号的 `{` —— grep 按字面量处理，规则永不匹配。
 #
-# 只对**紧跟数字或逗号**的 `{` 要求闭合，其余 `{` 是合法字面量，放过。扫描时跳过
-# \x 转义与 [...] 括号表达式，免得把 `\{` 和 `[{]` 这类正确写法误判成坏规则 ——
-# 校验过宽会把用户写对的规则判死，那同样是把闸门变成绕行理由。
-_fa_secret_bad_brace() {
-  local p=$1 n=${#1} i=0 c nxt rest
+# 扫描时跳过 \x 转义与 [...] 括号表达式，所以 `\(?`（可选的字面量左括号）、
+# `[(?]`、`ok\{brace` 这些**正确**写法不会被误判。校验过宽会把用户写对的规则
+# 判死，那同样是把闸门变成绕行理由。
+#
+# 结果写进 _FA_SECRET_DEAD 而不是 stdout：本机一次命令替换约 26ms（Windows 的
+# fork 代价），而这条路径每条 content 规则都要走；用变量让校验保持零 fork。
+# 返回 0 = 这条规则是坏的（原因在 _FA_SECRET_DEAD），1 = 没问题。
+_fa_secret_dead_rule() {
+  local p=$1 n=${#1} i=0 c nxt rest prev=0
+  _FA_SECRET_DEAD=""
   while [ "$i" -lt "$n" ]; do
     c=${p:i:1}
     case "$c" in
       '\')
-        i=$((i + 2))
-        continue
+        nxt=${p:i+1:1}
+        case "$nxt" in
+          '') break ;;                 # 结尾孤立反斜杠：grep 报错，交给整体编译检查
+          [wWbBsS]|[1-9]) ;;           # GNU 扩展 / 反向引用：真构造函数
+          '0')
+            # \1…\9 是反向引用，而且成员不够时 grep 自己报错（退出 2，编译检查抓得住）；
+            # 只有 \0 是例外：grep 收下并按字面量 0 匹配，写 \0 的人以为那是 NUL。
+            _FA_SECRET_DEAD="\\0 is not a back-reference (those start at \\1), so grep matches a literal '0'"
+            return 0 ;;
+          [A-Za-z])
+            _FA_SECRET_DEAD="ERE has no \\$nxt escape, so grep drops the backslash and matches a literal '$nxt'"
+            return 0 ;;
+        esac
+        i=$((i + 2)); prev=1; continue
         ;;
       '[')
         # 括号表达式：跳过可选的前导 ^ 与紧跟其后的字面量 ]
@@ -119,21 +174,48 @@ _fa_secret_bad_brace() {
         while [ "$i" -lt "$n" ] && [ "${p:i:1}" != ']' ]; do
           i=$((i + 1))
         done
-        i=$((i + 1))
-        continue
+        i=$((i + 1)); prev=1; continue
         ;;
+      '(')
+        nxt=${p:i+1:1}
+        if [ "$nxt" = '?' ]; then
+          _FA_SECRET_DEAD="'(?' is PCRE syntax, not ERE: grep reads it as literal characters, so this rule can never match what it means"
+          return 0
+        fi
+        prev=0
+        ;;
+      ')' )
+        prev=1 ;;                      # 分组结束可以接量词：(ab)*
+      '|')
+        prev=0 ;;                      # a|* 与 (*a) 一样匹配每一行
+      '^'|'$')
+        prev=0 ;;                      # 锚点不是可重复的原子：^* 匹配每一行
       '{')
         nxt=${p:i+1:1}
         case "$nxt" in
           [0-9]|',')
             rest=${p:i}
             case "$rest" in
-              *'}'*) ;;              # 闭合了；区间合法与否交给整体编译检查
-              *) return 0 ;;
+              *'}'*) ;;                # 闭合了；区间合法与否交给整体编译检查
+              *)
+                _FA_SECRET_DEAD="interval brace is never closed, so grep reads '{' as a literal and the rule can never match as written"
+                return 0 ;;
             esac
+            if [ "$prev" -eq 0 ]; then
+              _FA_SECRET_DEAD="interval repetition with nothing to repeat (grep matches every line, blocking every push)"
+              return 0
+            fi
             ;;
         esac
         ;;
+      '*'|'+'|'?')
+        if [ "$prev" -eq 0 ]; then
+          _FA_SECRET_DEAD="repetition operator '$c' with nothing to repeat (grep matches every line, blocking every push)"
+          return 0
+        fi
+        ;;
+      *)
+        prev=1 ;;
     esac
     i=$((i + 1))
   done
@@ -141,8 +223,9 @@ _fa_secret_bad_brace() {
 }
 
 # 解析 + 校验规则文件。content 模式写进 $2；stdout 打印 name glob（每行一个，
-# 交给 _fa_secret_scan_file 的 case 循环）。任何一处校验不过 -> stderr 诊断
-# （带行号）+ rc 1，绝不"跳过这条继续"。
+# 交给 _fa_secret_scan_file 的 case 循环）。`name!` 规则的 glob 前面加一个 `!`
+# 作为标记 —— 正则在扫描器里被拆成"命中清单 / 豁免清单"两份。任何一处校验不过
+# -> stderr 诊断（带行号）+ rc 1，绝不"跳过这条继续"。
 _fa_secret_load_rules() {
   local rules=$1 patfile=$2 cr=$'\r' line kind pat n=0 usable=0 rc=0
   [ -f "$rules" ] || { _fa_secret_warn "secret scan rules missing: $rules"; return 1; }
@@ -156,23 +239,28 @@ _fa_secret_load_rules() {
     kind=${line%%:*}
     pat=${line#*:}
     case "$kind" in
-      name)
+      name|name!)
         case "$pat" in
           '')   _fa_secret_warn "rules line $n: empty name pattern: $line"; return 1 ;;
           */*)  _fa_secret_warn "rules line $n: name pattern matches a basename, so it cannot contain '/': $line"; return 1 ;;
+          '!'*) _fa_secret_warn "rules line $n: a name pattern may not start with '!' (that prefix is reserved: it marks an exemption in the glob list): $line"; return 1 ;;
         esac
-        printf '%s\n' "$pat"
+        if [ "$kind" = 'name!' ]; then
+          printf '!%s\n' "$pat"       # 豁免清单
+        else
+          printf '%s\n' "$pat"
+        fi
         ;;
       content)
         [ -n "$pat" ] || { _fa_secret_warn "rules line $n: empty content pattern: $line"; return 1; }
-        if _fa_secret_bad_brace "$pat"; then
-          _fa_secret_warn "rules line $n: interval brace is never closed, so grep reads '{' as a literal and the rule can never match as written: $line"
+        if _fa_secret_dead_rule "$pat"; then
+          _fa_secret_warn "rules line $n: $_FA_SECRET_DEAD: $line"
           return 1
         fi
         printf '%s\n' "$pat" >> "$patfile" || return 1
         ;;
       *)
-        _fa_secret_warn "rules line $n: unknown rule kind '$kind' (want name: or content:): $line"
+        _fa_secret_warn "rules line $n: unknown rule kind '$kind' (want name:, name!: or content:): $line"
         return 1 ;;
     esac
     usable=$((usable + 1))
@@ -208,11 +296,14 @@ _fa_secret_load_rules() {
 
 # 单文件。命中行 -> stdout；0 干净 / 8 有命中 / 1 扫描没跑完
 _fa_secret_scan_file() {
-  local f=$1 patfile=$2 globs=$3 bname rest g pat m grc found=0
+  local f=$1 patfile=$2 globs=$3 bname rest g pat m grc found=0 exempt=0 hits=""
   [ -f "$f" ] || return 0
   bname=${f##*/}
 
   # name 规则：纯 bash 循环，一条规则零 fork。$g 故意不加引号 —— 它就是 glob。
+  # `!` 前缀是豁免清单（name! 规则）：命中即整个 basename 的 name 判定作废。
+  # 命中先攒进 hits、循环走完再决定发不发，所以豁免与规则顺序无关 —— 写在后面的
+  # 豁免同样能撤销写在前面的命中，否则"公钥放行"得靠人肉排序。
   rest=$globs
   while [ -n "$rest" ]; do
     case "$rest" in
@@ -220,11 +311,23 @@ _fa_secret_scan_file() {
       *) g=$rest; rest="" ;;
     esac
     [ -n "$g" ] || continue
-    # shellcheck disable=SC2254
-    case "$bname" in
-      $g) printf '%s:0:name:%s\n' "$f" "$g"; found=1 ;;
+    case "$g" in
+      '!'*)
+        # shellcheck disable=SC2254
+        case "$bname" in ${g#!}) exempt=1 ;; esac
+        ;;
+      *)
+        # shellcheck disable=SC2254
+        case "$bname" in
+          $g) hits="$hits$f:0:name:$g"$'\n' ;;
+        esac
+        ;;
     esac
   done
+  if [ "$exempt" -eq 0 ] && [ -n "$hits" ]; then
+    printf '%s' "$hits"
+    found=1
+  fi
 
   # content 规则：模式已编译进一个 -f 文件，每个文件只跑一条 grep（I4）
   if [ -s "$patfile" ]; then
