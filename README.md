@@ -48,11 +48,11 @@ prepare（会话前，人跑）→ preflight（会话前，AI 跑）→ [无人�
 | preflight | `bash scripts/sdd-fullauto-preflight [--repo DIR]` | 0 全过；9 任一 FAIL → **拒绝开工**；2 用法 |
 | audit | `bash scripts/sdd-fullauto-audit <base_sha> [--repo DIR] [--tasks N]` | 0 全绿（`base_sha` = 会话开始前的 HEAD）；10 有 FAIL；2 用法 |
 
-preflight 与 audit 逐项打印 `<OK|FAIL> <check-id> <详情>` 单行清单（preflight 13 项、audit 8 项）；prepare 收尾打印 `LABEL/TIER1/TIER2/BUNDLE_T2/WIP_PATCH/REMOTES` 清单，供人对照——**preflight 不读它**，每一项都重新从磁盘推导。**audit 在读晨报之前跑**——晨报是 AI 的自述，脚本才是证据；两者矛盾时信脚本。
+preflight 与 audit 逐项打印 `<OK|FAIL> <check-id> <详情>` 单行清单（preflight 14 项、audit 8 项——数它打印的行数即可自证，行数只以脚本为准）；prepare 收尾打印 `LABEL/TIER1/TIER2/BUNDLE_T2/WIP_PATCH/REMOTES` 清单，供人对照——**preflight 不读它**，每一项都重新从磁盘推导。**audit 在读晨报之前跑**——晨报是 AI 的自述，脚本才是证据；两者矛盾时信脚本。
 
-**依赖**：纯 bash + git（grep/tar/stat 等 POSIX 工具）。**不需要 Python，也不需要 jq**，无第三方依赖。
+**依赖**：三道闸本身只要 bash + git（grep/tar/stat 等 POSIX 工具），**不需要 Python，也不需要 jq**。但 `prepare` 装上的两个 git hook 不在此列：**`pre-push` 硬依赖 `gawk`（GNU awk）**——缺了它每一次 push 与镜像推送都会被拒绝，原因与自检见下文「依赖」节。
 
-**产物路径（双 tier，无条件双写）**：
+**产物路径（双 tier：T1 在位时双写，不在位只剩 T2）**：
 
 | 内容 | 路径 |
 |---|---|
@@ -78,7 +78,7 @@ git remote set-url --push origin "$(cat '/d/SDD-backups-fallback/<repo>/origin-p
 claude -p --permission-mode dontAsk --max-budget-usd <N> --max-turns <M>
 ```
 
-只验证到这四个 flag 被 Claude Code 2.1.251 的参数解析接受（`--max-turns` 是隐藏选项，`claude --help` 不列它但传值可用），**没有真跑过一次无人值守会话**——当配方骨架用。**禁用** `--dangerously-skip-permissions`（摘掉权限层）与 `--restricted`（会忽略 user/project/local settings，把你装的 hook 一并关掉）。
+只验证到这四个 flag 被 Claude Code 2.1.278 的参数解析接受（`--max-turns` 是隐藏选项，`claude --help` 不列它但传值可用），**没有真跑过一次无人值守会话**——当配方骨架用。**禁用** `--dangerously-skip-permissions`（摘掉权限层）与 `--restricted`（会忽略 user/project/local settings，把你装的 hook 一并关掉）。
 
 GitHub fork 隔离层在 M2（`prepare` 不建 fork 也不建 PAT——GitHub 没有建 fine-grained PAT 的 API）；M1 交付的是本地双 tier 灾备 + 两道 hook。
 
@@ -91,7 +91,7 @@ GitHub fork 隔离层在 M2（`prepare` 不建 fork 也不建 PAT——GitHub �
 - **作用域边界**：全套保险只覆盖 `$repo_root`。工作区之外——整块磁盘、其他项目、`~/.ssh`、浏览器 profile——**没有任何一层在管**。本机 C:/D: 均已 96%+ 占满，一次"顺手清理磁盘"就落在全部防护之外。
 - **提示注入**：每一层都假设 *AI 在努力做对的事，只是可能失误*；没有一层假设"AI 被第三方指示"。而 `--fullauto` 的字面意思就是无人值守地读外部内容（依赖 README、报错信息、issue、网页）。人在场时注入表现为"AI 突然要做怪事"，你一眼喊停；无人值守时没有那一眼。
 - **备份防丢，不防外泄**：备份可以完好无损，而代码已经通过网络走了前门。网络出口是本设计里唯一**没有真正设防**的维度。
-- **机械门验流程，不验对错**：preflight 13 项 + audit 8 项查的全是"过程走对了吗"。**没有一项能查**"测试全绿但测的是错的东西"、"10 个任务做的是同一个错误的 10 种变体"、"需求实现了但实现的是 AI 理解的那个需求"。机械门只能检测**减少**（删文件、删断言），检测不了**从未真正存在**——AI 新写的空洞测试（`assert_eq 1 1`）没有任何机械检查能发现。
+- **机械门验流程，不验对错**：preflight 14 项 + audit 8 项查的全是"过程走对了吗"。**没有一项能查**"测试全绿但测的是错的东西"、"10 个任务做的是同一个错误的 10 种变体"、"需求实现了但实现的是 AI 理解的那个需求"。机械门只能检测**减少**（删文件、删断言），检测不了**从未真正存在**——AI 新写的空洞测试（`assert_eq 1 1`）没有任何机械检查能发现。
 - **虚假信心**：audit 打印一屏 OK，人会扫一眼就 merge，而不再看 diff。**用一次真实的检查，换了一次机械的、覆盖更窄的检查。**
 
 > 这套保险保证"你不会失去已有的东西"，不保证"你会得到想要的东西"。别让前者的绿色，替后者的判断签字。
@@ -157,6 +157,7 @@ task-brief → 派 implementer(N) → 【立即派 implementer(N+1)，同时】�
 ## 依赖
 
 - **Claude Code**（必需）——SDD 是 Claude Code 的 slash-only 技能
+- **`gawk`（GNU awk）——`--fullauto` 的硬要求**：`prepare` 装上的 `pre-push` hook 用一个 gawk 进程按 `RS = "\0"` 逐字节切分 `git cat-file --batch` 的 blob 流（切分靠 NUL 分隔、保真靠逐字节读写）。POSIX awk 这两点都不保证，macOS 自带的是 BSD awk，**没有降级方案**——宁可按 fail-closed 拒绝推送，也不降级到会把错位字节流报成"干净"的 awk。缺了它的后果不是"少扫一个文件"：**每一次 push、以及每一次镜像推送（`post-commit` 的 `git push --mirror` 会再次进入 `pre-push`）都被拒绝**，整夜备份静默停更（早上 `audit` 的 `mirror-log` / `mirror-synced` 报 FAIL 是唯一提示）。跑 `--fullauto` 前自检一次：`gawk 'BEGIN { RS = "\0" } END { exit 0 }' </dev/null`（rc=0 即可用）。拒绝信息会标注这是 **hook 自身故障，不是凭据命中**——别去找一个并不存在的密钥
 - **superpowers 插件**（推荐）——阶段①用 `writing-plans`、阶段⑤用 `finishing-a-development-branch`；SDD 在其上定制了模型分配表、ledger 格式、报告契约、冒烟出口、记忆埋点。`scripts/` 三工具自含，不依赖插件路径
 
 ## 安装

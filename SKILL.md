@@ -152,7 +152,7 @@ task-brief → 派 implementer(N) → 【立即派 implementer(N+1)，同时】�
 # 人跑：备份 + 双 tier 镜像 + hook 安装 + 恢复演练 + 锁 origin（默认作用于当前仓库）
 bash <SDD>/scripts/sdd-fullauto-prepare [--repo DIR] [--label LABEL]
 
-# AI 跑：13 项机械闸，任一 FAIL 即 exit 9
+# AI 跑：14 项机械闸，任一 FAIL 即 exit 9
 bash <SDD>/scripts/sdd-fullauto-preflight [--repo DIR]
 
 # 人跑：8 项机械验收，有 FAIL 即 exit 10（base_sha = 会话开始前的 HEAD）
@@ -161,11 +161,13 @@ bash <SDD>/scripts/sdd-fullauto-audit <base_sha> [--repo DIR] [--tasks N]
 
 两条纪律，都来自实测：**prepare 与 preflight 之间不要提交**——bundle 必须覆盖你正要交给会话的那个 HEAD，树一动 drill 就红（实测：prepare 之后又提交，preflight 立刻报 `FAIL drill restore drill FAILED`）；**preflight 不读 prepare 的清单**，它每一项都重新从磁盘推导——信被它闸的东西的闸门不是闸门。
 
+**`gawk` 是硬要求，不是"可选优化"**：`prepare` 装的两个 git hook 里，`pre-push` 用一个 gawk 进程按 `RS = "\0"` 逐字节切分 `git cat-file --batch` 的 blob 流——POSIX awk 不保证这一点，而 macOS 自带的恰是 BSD awk，**没有降级方案**（拒绝推送好过对着错位的字节流报"干净"）。缺了它，每一次 push 与每一次镜像推送都被拒绝（fail-closed），备份整夜静默停更。开工前自检：`gawk 'BEGIN { RS = "\0" } END { exit 0 }' </dev/null`（rc=0 即可用）。拒绝信息会标注这是 **hook 自身故障，不是凭据命中**——别当成密钥误报去排查。
+
 ### 双重保险的真实定位：都是灾备，不是隔离
 
 | 层 | 形态 | 买到什么 |
 |---|---|---|
-| 本地双 tier | 全 refs 的 `<label>.bundle` + 未提交改动快照（`--binary` patch + untracked tar），**无条件双写**：T1 `E:\SDD-backups\<repo>\`（离盘；基目录需先存在，不在位只警告不报错）＋ T2 `D:\SDD-backups-fallback\<repo>\`（恒写兜底） | 工作区被 `reset --hard` / `rm -rf` 毁掉后，历史与未提交改动都捞得回来 |
+| 本地双 tier | 全 refs 的 `<label>.bundle` + 未提交改动快照（`--binary` patch + untracked tar），**T1 在位时双写**：T1 `E:\SDD-backups\<repo>\`（离盘；基目录需先存在，不在位只警告不报错）＋ T2 `D:\SDD-backups-fallback\<repo>\`（恒写兜底） | 工作区被 `reset --hard` / `rm -rf` 毁掉后，历史与未提交改动都捞得回来 |
 | GitHub fork | 镜像只推到隔离 fork，PAT 只给该 fork 的 `contents:write`（**M2**：prepare 不建 fork 也不建 PAT——GitHub 没有建 fine-grained PAT 的 API） | 上游仓库不被污染 |
 
 **必须看清二者的定位差异：它们都是灾备，不是隔离。** 备份防的是"东西没了"，fork 防的是"推错了地方"；两者都不阻止会话**读**任何东西、**删**任何东西。真正的隔离——让会话物理上够不着——在 M2（独立账户 / 快照 / 离机副本）。
@@ -195,7 +197,7 @@ claude -p --permission-mode dontAsk --max-budget-usd <N> --max-turns <M>
 - `-p`（headless）+ `--permission-mode dontAsk` = 永不提示；未命中 allow 的一律**拒绝**（确定性 fail-closed）
 - `--max-budget-usd` 是唯一的内置硬预算闸，且**仅 print 模式可用**
 - **禁用 `--dangerously-skip-permissions`**——它把权限层整个摘掉，本节所有闸当场作废
-- **禁用 `--restricted`**——它会**忽略 user/project/local settings**，把你装的 hook 一并关掉（2.1.251 `claude --help` 原文：ignores user, project and local settings files）
+- **禁用 `--restricted`**——它会**忽略 user/project/local settings**，把你装的 hook 一并关掉（2.1.278 `claude --help` 原文：ignores user, project and local settings files）
 - **未实测**：本机只验到这四个 flag 被 CLI 参数解析接受，没有真跑过一次无人值守会话。把它当配方骨架，不要当已验证的配方。
 
 ### 诚实边界清单（不许省，不许软化）
@@ -216,7 +218,7 @@ claude -p --permission-mode dontAsk --max-budget-usd <N> --max-turns <M>
 - **作用域边界**：全套保险只覆盖 `$repo_root`。工作区之外——整块磁盘、其他项目、`~/.ssh`、浏览器 profile——**没有任何一层在管**。本机 C:/D: 均已 96%+ 占满，一次"顺手清理磁盘"就落在全部防护之外。
 - **提示注入**：每一层都假设 *AI 在努力做对的事，只是可能失误*。没有任何一层假设"AI 被第三方指示"。而 `--fullauto` 的字面意思就是无人值守地读外部内容（依赖 README、报错信息、issue、网页）。人在场时注入表现为"AI 突然要做怪事"，你一眼喊停；无人值守时没有那一眼。
 - **备份防丢，不防外泄**：全套备份可以完好无损，而代码已经通过网络走了前门。网络出口是本设计里唯一**没有真正设防**的维度。
-- **机械门验流程，不验对错**：preflight 13 项 + audit 8 项查的全是"过程走对了吗"。**没有一项能查**"测试全绿但测的是错的东西"、"10 个任务做的是同一个错误的 10 种变体"、"需求实现了但实现的是 AI 理解的那个需求"。而且机械门只能检测**减少**（删文件、删断言——实测：删掉一行 `assert_eq` 会让 audit 报 FAIL），检测不了**从未真正存在**——AI 新写的空洞测试（`assert_eq 1 1`）没有任何机械检查能发现。
+- **机械门验流程，不验对错**：preflight 14 项 + audit 8 项查的全是"过程走对了吗"。**没有一项能查**"测试全绿但测的是错的东西"、"10 个任务做的是同一个错误的 10 种变体"、"需求实现了但实现的是 AI 理解的那个需求"。而且机械门只能检测**减少**（删文件、删断言——实测：删掉一行 `assert_eq` 会让 audit 报 FAIL），检测不了**从未真正存在**——AI 新写的空洞测试（`assert_eq 1 1`）没有任何机械检查能发现。
 - **虚假信心**：audit 打印一屏 OK（8 行），人会扫一眼就 merge，而不再看 diff。**用一次真实的检查，换了一次机械的、覆盖更窄的检查。** 这种失败的伤害发生在早上，由人自己完成。
 
 > 一句话：这套保险保证"你不会失去已有的东西"，不保证"你会得到想要的东西"。别让前者的绿色，替后者的判断签字。
