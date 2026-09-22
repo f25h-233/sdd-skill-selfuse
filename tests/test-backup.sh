@@ -129,4 +129,21 @@ t_begin "fa_backup_age: 无 bundle 时 exit 7"
 out=$( cd "$repo" && fa_backup_age "$(fa_tmp)" 2>/dev/null ); rc=$?
 assert_exit 7 "$rc"
 
+# 极性：新鲜度判据是 `[ "$age" -lt "$max_age" ]`，它对**负数恒真**。所以 mtime 在未来
+# 时返回一个负数 = 把"应当在闸门上失败"的状态读成"新鲜"（实测旧行为：−103377768）。
+# 伪造只需一行 `touch -t 203001010000`，正好是最该挡住的那一类。
+t_begin "fa_backup_age: mtime 在未来 → exit 7，绝不返回负数（否则新鲜度闸门恒真）"
+sleep 1
+( cd "$repo" && fa_backup_age "$dest" ); rc=$?          # 正面控制：改 mtime 之前它是好的
+assert_exit 0 "$rc"
+touch -t 203001010000 "$dest/b2.bundle" 2>/dev/null
+out=$( cd "$repo" && fa_backup_age "$dest" 2>/dev/null ); rc=$?
+assert_exit 7 "$rc"
+assert_eq "$out" ""
+# 非空洞：被 touch 的那个文件仍是 `fa_backup_latest` 选中的那个（否则上面那条 7 可能
+# 来自"没有 bundle"，与极性无关）。
+assert_eq "$( cd "$repo" && fa_backup_latest "$dest" )" "$dest/b2.bundle"
+# 收尾：把时间戳还给现在，免得后面的用例（如果有）读到一个来自未来的最新件
+touch "$dest/b2.bundle" 2>/dev/null
+
 t_summary

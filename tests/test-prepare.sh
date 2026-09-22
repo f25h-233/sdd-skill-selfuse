@@ -422,4 +422,123 @@ assert_contains "$out" "step 3"
 assert_not_contains "$out" "mirror ready"
 assert_not_contains "$out" "prepare OK"
 
+# ---------- 镜像的 HEAD 与"能不能从镜像恢复" ----------
+# 2026-09-22 实测的失效形态：`git init --bare` 的 HEAD 取自 init.defaultBranch
+# （本机全局 = master），而仓库分支是 main。`git push --mirror` 只创建 refs/heads/main，
+# 镜像 HEAD 仍指向不存在的 refs/heads/master，于是
+#   $ git clone <mirror> out
+#   warning: remote HEAD refers to nonexistent ref, unable to checkout
+#   $ echo $?     -> 0        （而 out/ 里只有 .git/）
+# clone 返回 0 却只产出一棵空树 —— 工具报告它做成了一件没做成的事，而且只在真正需要
+# 恢复的那天才翻开（镜像里装着整夜的提交）。所以 HEAD 必须显式指向被镜像的分支，
+# 并且有一条**演练**会在它没指对时红。
+t_begin "prepare: 镜像的 HEAD 指向被镜像的分支（仓库用 main 而非 init.defaultBranch）"
+repo_m=$(make_tmp_repo); name_m=$(basename "$repo_m")
+# 用 branch -m **改名**而不是 checkout -b：后者会留下 refs/heads/master，
+# 而 `git push --mirror` 会把 master 一并推过去 —— 于是镜像那个"指向 master 的 HEAD"
+# 恰好指得到一个存在的 ref，失效形态复现不出来（实测：checkout -b 版本这一条全绿）。
+( cd "$repo_m" && git branch -m main ) >/dev/null 2>&1
+( cd "$repo_m" && bash "$PREPARE" >/dev/null 2>&1 ); rc=$?
+assert_exit 0 "$rc"
+mirror_m="$SDD_FULLAUTO_TIER2/$name_m/$name_m.git"
+# 夹具自证：本机全局 init.defaultBranch 就是 master，所以"HEAD 是 main"这条断言
+# 只可能来自 prepare 的显式设定，不可能来自 git 的默认值。
+assert_eq "$(git -C "$repo_m" symbolic-ref --quiet HEAD)" "refs/heads/main"
+assert_eq "$(git -C "$mirror_m" symbolic-ref --quiet HEAD)" "refs/heads/main"
+# 真正的判据不是 HEAD 文件的内容，而是"克隆它能不能得到一棵真的树" —— 这正是一次
+# 恢复。只比 HEAD 符号名的话，一个 push 没落地的镜像照样通过。
+clone_out="$sandbox/mirror-clone"
+rm -rf "$clone_out"
+( git clone --quiet "$mirror_m" "$clone_out" ) >/dev/null 2>&1; clone_rc=$?
+assert_exit 0 "$clone_rc"
+assert_file "$clone_out/seed.txt"          # 正面控制：树里有东西，不是只有 .git/
+assert_eq "$(git -C "$clone_out" rev-parse HEAD 2>/dev/null)" "$(git -C "$repo_m" rev-parse HEAD)"
+
+t_begin "prepare: 镜像不可克隆（HEAD 指错）→ exit 6、点名 step 6 与镜像路径"
+# 注入的是**真实故障**：仓库在 main 上，而镜像的 HEAD 被留在 init.defaultBranch
+# （master，本机全局值）。拦掉 symbolic-ref 就复现了修复前的那一步 —— 于是这次的
+# "镜像 HEAD = refs/heads/master"不是我们摆出来的布景，而是旧代码真会留下的状态。
+# 非空洞：同一次运行里两个 bundle 的演练都通过了，红的只可能是镜像那一条。
+repo_mh=$(make_tmp_repo); name_mh=$(basename "$repo_mh")
+( cd "$repo_mh" && git branch -m main ) >/dev/null 2>&1
+make_git_shim "$sandbox/shim-symref" '*"symbolic-ref HEAD"*' 1
+out=$( cd "$repo_mh" && PATH="$sandbox/shim-symref:$PATH" bash "$PREPARE" 2>&1 ); rc=$?
+assert_exit 6 "$rc"
+assert_contains "$out" "step 6 (mirror drill)"
+# 第 3 步按 tier1 -> tier2 走，tier1 在位时先撞上它 —— 所以点名的是 tier1 那份镜像。
+# 断言用镜像的**名字**而不是某一个 tier 的完整路径，好让两条 tier 都能满足它。
+assert_contains "$out" "/$name_mh.git"
+assert_contains "$out" "resolvable HEAD"       # 成因必须随消息一起到人眼前
+assert_not_contains "$out" "prepare OK"
+assert_no_file "$repo_mh/.git/hooks/post-commit"   # 演练失败必须停在装 hook 之前
+# 镜子里的 HEAD 确实是错的（不是我们编出来的）：这一条把注入坐实成旧行为。
+assert_eq "$(git -C "$SDD_FULLAUTO_TIER1/$name_mh/$name_mh.git" symbolic-ref --quiet HEAD)" "refs/heads/master"
+
+# ---------- 第 6 步的 tier1 那一半 ----------
+t_begin "prepare: tier1（离盘）的 bundle 也演练 —— 它是唯一扛得住整盘挂掉的那份"
+# 只坏 tier1 的那一份：drill 的临时目录被一个**普通文件**占住（NTFS 上 chmod 挡不住
+# 写入，普通文件挡得住 mkdir —— 与上面 tier2 那条同一个便携触发）。
+repo_d1=$(make_tmp_repo); name_d1=$(basename "$repo_d1")
+mkdir -p "$SDD_FULLAUTO_TIER1/$name_d1"
+: > "$SDD_FULLAUTO_TIER1/$name_d1/drill"
+out=$( cd "$repo_d1" && bash "$PREPARE" 2>&1 ); rc=$?
+assert_exit 6 "$rc"
+assert_contains "$out" "off-drive bundle"      # 点名的必须是 tier1 那一份
+assert_not_contains "$out" "prepare OK"
+# 非空洞（正面控制）：把占位的文件挪开，同一条路立刻转绿 —— 证明上面那条红来自 tier1
+# 的演练，而不是这一轮里别的什么东西坏了。
+rm -f "$SDD_FULLAUTO_TIER1/$name_d1/drill"
+out=$( cd "$repo_d1" && bash "$PREPARE" 2>&1 ); rc=$?
+assert_exit 0 "$rc"
+assert_contains "$out" "prepare OK"
+
+# ---------- 被 gitignore 的 SDD 工作目录 ----------
+# bundle 只装已提交历史；wip 的 untracked 清单带 --exclude-standard（忽略项不算未跟踪）；
+# preflight/audit 的 worktree 用 `git status -uall`（忽略项不报）。于是 gitignore 之下的
+# 路径在**每一层**都隐形 —— 而本项目的 SDD 工作目录按约定就在那里（本仓库是
+# `.superpowers/sdd/.gitignore` 里一行 `*`），`parked.md` 又是这整套机制把人接回来的
+# 唯一通道。判据必须包含"两个闸门确实看不见它"这一条否定断言，以及一个反面控制
+# （它在快照里），否则"已保护"与"根本没这回事"分不出来。
+t_begin "prepare: 被 gitignore 的 SDD 工作目录进快照（同一次里两个闸门都看不见它）"
+repo_s=$(make_tmp_repo); name_s=$(basename "$repo_s")
+mkdir -p "$repo_s/.superpowers/sdd"
+printf '*\n' > "$repo_s/.superpowers/sdd/.gitignore"
+printf -- '- 预算超了,等人拍板\n' > "$repo_s/.superpowers/sdd/parked.md"
+out=$( cd "$repo_s" && bash "$PREPARE" 2>/dev/null ); rc=$?
+assert_exit 0 "$rc"
+# 否定断言的空洞风险：`assert_eq ""` 在工作区其实很脏时也会绿。所以先证明**同一个
+# 目录里有一个真实文件**（下面 tar 的成员断言），再证明两个闸门对它是盲的。
+assert_eq "$( cd "$repo_s" && git status --porcelain -uall )" ""
+state_tar=$(printf '%s\n' "$out" | sed -n 's/^WIP_STATE=//p' | head -1)
+assert_file "$state_tar"
+assert_contains "$out" "WIP_STATE=$SDD_FULLAUTO_TIER2/$name_s/"
+if [ -f "$state_tar" ]; then
+  members=$(tar -tf "$state_tar" 2>/dev/null)
+  assert_contains "$members" ".superpowers/sdd/parked.md"
+  assert_contains "$members" ".superpowers/sdd/.gitignore"
+  # 还原：成员是仓库相对路径，所以落位是确定的（不必猜解包到哪）
+  unpack="$sandbox/state-unpack"
+  rm -rf "$unpack"; mkdir -p "$unpack"
+  tar -xf "$state_tar" -C "$unpack" 2>/dev/null; unpack_rc=$?
+  assert_exit 0 "$unpack_rc"
+  assert_contains "$(cat "$unpack/.superpowers/sdd/parked.md" 2>/dev/null)" "预算超了"
+fi
+# 反面控制：同一时刻 bundle 里**没有**它（bundle 装的是已提交历史，parked.md 从未提交）
+if [ -f "$state_tar" ]; then
+  b_s=$(ls -t "$SDD_FULLAUTO_TIER2/$name_s"/*.bundle 2>/dev/null | head -1)
+  bin_dump="$sandbox/bundle-clone"
+  rm -rf "$bin_dump"
+  ( git clone --quiet "$b_s" "$bin_dump" ) >/dev/null 2>&1
+  assert_no_file "$bin_dump/.superpowers/sdd/parked.md"
+  assert_file "$bin_dump/seed.txt"                # 正面控制：那棵树不是空的
+fi
+# 指向仓库外的 state dir 不猜、不静默：明确拒绝并说明没快照
+t_begin "prepare: SDD_FULLAUTO_STATE_DIR 必须是仓库相对路径（绝对路径被拒绝且说出来）"
+out=$( cd "$repo_s" && SDD_FULLAUTO_STATE_DIR="/etc" bash "$PREPARE" 2>&1 ); rc=$?
+assert_exit 0 "$rc"
+assert_contains "$out" "must be a repo-relative path"
+# 空值：没有快照，也不假装有（比"WIP_STATE= 这行存在"强 —— 后者在真做了快照时同样成立）
+assert_eq "$(printf '%s\n' "$out" | sed -n 's/^WIP_STATE=//p' | head -1)" ""
+assert_contains "$out" "prepare OK"
+
 t_summary

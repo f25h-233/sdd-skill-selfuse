@@ -93,6 +93,51 @@ fa_wip_capture() {
   return 0
 }
 
+# 把仓库内一个（很可能被 gitignore 的）目录打进 <dest>/<label>.<name>.tar。
+#
+# 存在的理由见 prepare 的第 5b 步：bundle 只装已提交历史，`git ls-files -o
+# --exclude-standard` 看不见被忽略的路径，`git status -uall` 也不报它们 —— SDD 工作目录
+# （`.superpowers/`，本仓库是 `.superpowers/sdd/.gitignore` 里一行 `*`）在每一层都是
+# 隐形的，而 `parked.md` 正是这整套机制把人接回来的那条通道。
+#
+# 成员名是**仓库相对**路径（`-C "$root"` + 相对 srcdir 收集），所以还原有确定落位：
+#   mkdir -p /tmp/sdd-recover && tar -xf '<tar>' -C /tmp/sdd-recover
+# 刻意**不**在还原路径上自动覆盖：那是恢复工具，不是"用旧快照盖掉你更新的工作"的工具。
+#
+# srcdir 不在仓库内 → 2（用法错）：成员名一旦不是仓库相对的，"还原到哪"就没有答案。
+# srcdir 不存在 → 0 且 stdout 为空行（"这一类东西没有"不是错误）。
+# -> stdout tar 路径（或空行）；0 / 1 / 2 / 3
+fa_wip_pack_dir() {
+  local dest label srcdir name root rel tar_p
+  [ $# -eq 4 ] || return 2
+  dest=$1
+  label=$2
+  srcdir=$3
+  name=$4
+  fa_wip_label_ok "$label" || return 2
+  case "$name" in
+    ''|.|..) return 2 ;;
+    *[!A-Za-z0-9._-]*) return 2 ;;
+  esac
+  [ -d "$srcdir" ] || { printf '\n'; return 0; }
+  root=$(fa_repo_root) || return 1
+  case "$srcdir" in
+    "$root"/*) rel=${srcdir#"$root"/} ;;
+    *) return 2 ;;
+  esac
+  mkdir -p "$dest" 2>/dev/null || return 3
+  [ -w "$dest" ] || return 3
+  tar_p="$dest/$label.$name.tar"
+  rm -f "$tar_p" 2>/dev/null
+  # 失败必须出声（与 fa_wip_capture 的 untracked tar 同一裁决：把 tar 的失败吞掉正是
+  # "快照静默挂掉"的形态）。
+  tar -C "$root" -cf "$tar_p" "$rel" >/dev/null 2>&1 \
+    || { fa_warn "state dir could not be packed (tar failed): $srcdir"; return 1; }
+  [ -s "$tar_p" ] || { fa_warn "state dir tar is empty: $tar_p"; return 1; }
+  printf '%s\n' "$tar_p"
+  return 0
+}
+
 # 还原 patch + untracked 到 target_repo。
 #
 # 还原后的改动一律是未 staged 状态 —— 备份的目的是内容不丢，不是复刻 index。

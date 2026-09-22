@@ -75,6 +75,79 @@ fa_backup_drill() {
   return 0
 }
 
+# 演练失败的原因必须到人眼前：静默返回 6 会让"镜像压根克隆不动"与"克隆得动但 HEAD
+# 不对"长得一模一样，而两者的处置完全不同。前缀与 common.sh 的 fa_warn 同形
+# （backup.sh 不 source common.sh，所以不复用它）。
+_fa_mirror_drill_note() { printf '[sdd-fullauto] mirror drill: %s\n' "$*" >&2; }
+
+# 镜像恢复演练：bare 镜像 → clone 出真实的树 → fsck --full → HEAD 与期望值比对。
+# 成功时打印复原出来的 HEAD sha。0 / 2 / 6
+#
+# 为什么镜像必须单独演练（2026-09-22 本机实测）：`git init --bare` 把 HEAD 写在
+# init.defaultBranch 上（本机全局 = master），而被镜像的仓库分支常常是 main。
+# `git push --mirror` 只创建 refs/heads/main，镜像的 HEAD 却指向一个**不存在**的
+# refs/heads/master。此时：
+#
+#   $ git clone <mirror> out
+#   warning: remote HEAD refers to nonexistent ref, unable to checkout
+#   $ echo $?
+#   0                      # 而 out/ 里只有 .git/，一棵空树
+#
+# 工具报告它做成了一件没做成的事 —— 正是本项目存在的理由所指的失效形态，而且它只会
+# 在真正需要恢复的那天才翻开（镜像里装着整夜的提交，bundle 只是 prepare 时刻的旧快照）。
+# 所以判据落在三件**可观测**的事上，缺一不可：
+#   1) clone 得动；
+#   2) 复原出来的 HEAD 等于期望值（空树的 HEAD 解析出来是字面量 "HEAD"，见 audit 注释）；
+#   3) 工作树非空（只有 .git/ 的树不算恢复成功）。
+# 第 3 条的已知边界：HEAD 的 tree 本身为空（一个没有任何文件的提交）时也会判 6 ——
+# 那对本 harness 是无意义输入（没有已跟踪文件就没有可扫的密钥、没有可删的测试）。
+fa_mirror_drill() {
+  local mirror tmpdir want got bare err n
+  [ $# -eq 3 ] || return 2
+  mirror=$1
+  tmpdir=$2
+  want=$3
+  [ -n "$mirror" ] || return 2
+  [ -n "$want" ] || return 2
+  [ -d "$mirror" ] || { _fa_mirror_drill_note "not a directory: $mirror"; return 6; }
+  bare=$(git -C "$mirror" rev-parse --is-bare-repository 2>/dev/null)
+  if [ "$bare" != "true" ]; then
+    _fa_mirror_drill_note "not a bare repository (rev-parse --is-bare-repository=[$bare]): $mirror"
+    return 6
+  fi
+  mkdir -p "$tmpdir" 2>/dev/null || {
+    _fa_mirror_drill_note "cannot create the scratch dir: $tmpdir"
+    return 6
+  }
+  rm -rf "$tmpdir/drill" 2>/dev/null
+  if ! err=$(git clone --quiet "$mirror" "$tmpdir/drill" 2>&1); then
+    _fa_mirror_drill_note "clone FAILED: git said: ${err:-<no output>}"
+    return 6
+  fi
+  if ! git -C "$tmpdir/drill" fsck --full >/dev/null 2>&1; then
+    _fa_mirror_drill_note "the clone does not pass fsck --full"
+    return 6
+  fi
+  # 解析不出 HEAD（坏 refs、空仓库）与"HEAD 解析成别的提交"分开报：前者是"镜像不能
+  # 用"，后者是"镜像落后"。这里的判据是前者，落后的判决归 mirror-synced。
+  if ! got=$(git -C "$tmpdir/drill" rev-parse --verify --quiet HEAD 2>/dev/null); then
+    _fa_mirror_drill_note "the clone has no resolvable HEAD — a clone of this mirror cannot produce a working tree"
+    return 6
+  fi
+  if [ "$got" != "$want" ]; then
+    _fa_mirror_drill_note "restored HEAD [$got] does not match the expected [$want]"
+    return 6
+  fi
+  n=$( cd "$tmpdir/drill" 2>/dev/null && ls -A 2>/dev/null | grep -c -vx '.git' ) || n=0
+  case "$n" in ''|*[!0-9]*) n=0 ;; esac
+  if [ "$n" -eq 0 ]; then
+    _fa_mirror_drill_note "the clone checked out an EMPTY working tree (only .git/) — the mirror's HEAD points at a ref that does not exist; git prints 'remote HEAD refers to nonexistent ref' and still exits 0"
+    return 6
+  fi
+  printf '%s\n' "$got"
+  return 0
+}
+
 # 最新 bundle（按 mtime）。0 / 2 / 7
 fa_backup_latest() {
   local dest f newest
@@ -94,14 +167,31 @@ fa_backup_latest() {
 }
 
 # 最新 bundle 距今秒数。0 / 2 / 7
+#
+# **未来的 mtime 一律判 7（= 没有可用的 bundle），并明说原因。** 这不是精度问题而是
+# 极性错误（T2，2026-09-22 实测 −103377768）：新鲜度判据是
+# `[ "$age" -lt "$max_age" ]`，它对负数**恒真**，于是"备份来自未来"这一状态会让
+# **应当失败的闸门通过**。闸门在这里宁可红：一个 mtime 在未来的文件，要么是伪造
+# （`touch -t 203001010000` 一行就能把过期 bundle 变"新鲜"），要么是时钟跳变 ——
+# 两种都不该被读成"备份是新鲜的"。
+# 负值不进 stdout（只留诊断）：调用方拿到一个负数再自己比，正是这一次要根除的形态。
 fa_backup_age() {
-  local latest now mtime
+  local latest now mtime age
   [ $# -eq 1 ] || return 2
   latest=$(fa_backup_latest "$1") || return 7
   now=$(date +%s)
   mtime=$(stat -c %Y "$latest" 2>/dev/null) \
     || mtime=$(stat -f %m "$latest" 2>/dev/null) \
     || return 7
-  printf '%s\n' "$((now - mtime))"
+  case "$now" in ''|*[!0-9]*) return 7 ;; esac
+  case "$mtime" in ''|*[!0-9]*) return 7 ;; esac
+  age=$((now - mtime))
+  if [ "$age" -lt 0 ]; then
+    if command -v fa_warn >/dev/null 2>&1; then
+      fa_warn "newest bundle has a timestamp in the FUTURE (mtime $mtime > now $now, age ${age}s): $latest — refusing to call it fresh"
+    fi
+    return 7
+  fi
+  printf '%s\n' "$age"
   return 0
 }
