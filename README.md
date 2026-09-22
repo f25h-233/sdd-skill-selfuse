@@ -85,7 +85,14 @@ git clone '/d/SDD-backups-fallback/<repo>/<label>.bundle' /tmp/recovered
 git clone '/d/SDD-backups-fallback/<repo>/<repo>.git' /tmp/recovered
 # 未提交改动 + 被 gitignore 的 SDD 工作目录（都在 <tier2> 下，同一 label）
 git -C <repo> apply --binary '<tier2>/<label>.wip.patch'
-tar -xf '<tier2>/<label>.untracked.tar' -C <repo>     # 还原前先看一眼成员名单
+# untracked：**不要**直接 `tar -xf '<tier2>/<label>.untracked.tar' -C <repo>`。
+# 那条命令会**静默覆盖**你更新的同名文件（实测 rc=0，且你那份新的没了）—— 备份工具不该
+# 用旧快照盖掉更新的工作。库里的 fa_wip_restore 是安全的那一半：已存在的目标一律让位、
+# 逐条告警，被跳过的成员原件仍留在 tar 里随时可取。它**没有 CLI 入口**（登记为待补），
+# 所以直接调库（先看一眼成员也可以用 `tar -tf '<tier2>/<label>.untracked.tar'`）：
+bash -c '. "<repo>/scripts/sdd-fullauto-lib/common.sh"; . "<repo>/scripts/sdd-fullauto-lib/wip.sh"; fa_wip_restore "<tier2>" "<label>" "<repo>"'
+# SDD 工作目录快照：成员是仓库相对路径，所以刻意解到**仓库之外**再自己挑要哪几个 ——
+# 同一条 tar 直接解进 <repo> 同样会覆盖新文件，别那么做。
 mkdir -p /tmp/sdd-recover && tar -xf '<tier2>/<label>.statedir.tar' -C /tmp/sdd-recover
 ```
 
