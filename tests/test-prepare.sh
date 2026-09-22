@@ -541,4 +541,35 @@ assert_contains "$out" "must be a repo-relative path"
 assert_eq "$(printf '%s\n' "$out" | sed -n 's/^WIP_STATE=//p' | head -1)" ""
 assert_contains "$out" "prepare OK"
 
+# `./` 拼写上是"仓库相对路径"，所以躲过了上面那条白名单，而它解析出来就是仓库根：
+# 实测旧版本把**整个仓库**（含 .git）打进 statedir.tar —— 47 个 .git/… 成员，无告警。
+t_begin "prepare: SDD_FULLAUTO_STATE_DIR=./ 不许把整个仓库打进 statedir.tar"
+out=$( cd "$repo_s" && SDD_FULLAUTO_STATE_DIR="./" bash "$PREPARE" 2>&1 ); rc=$?
+assert_exit 0 "$rc"
+assert_contains "$out" "resolves to the repository root"
+assert_eq "$(printf '%s\n' "$out" | sed -n 's/^WIP_STATE=//p' | head -1)" ""
+
+# 反面控制：同一个仓库、同一个 label，只把取值换回默认值 —— 快照照做，而且成员里
+# **没有** .git/。没有这一条，"上面那个 tar 不存在"可能只是因为这台机器上根本打不出
+# statedir.tar（那样上一条就是空断言）。
+t_begin "prepare: 同仓库同 label 的默认值仍然快照，且成员里没有 .git/"
+out2=$( cd "$repo_s" && bash "$PREPARE" 2>&1 ); rc=$?
+assert_exit 0 "$rc"
+state_tar2=$(printf '%s\n' "$out2" | sed -n 's/^WIP_STATE=//p' | head -1)
+assert_file "$state_tar2"
+if [ -f "$state_tar2" ]; then
+  members2=$(tar -tf "$state_tar2" 2>/dev/null)
+  assert_contains "$members2" ".superpowers/sdd/parked.md"
+  assert_not_contains "$members2" ".git/"
+fi
+
+# 设了但不存在：旧行为是**静默 no-op**（没有快照，也没有一句话）—— 与"这一类东西
+# 本来就没有"长得一模一样，而代价是整份 SDD 工作目录不在备份里。
+t_begin "prepare: SDD_FULLAUTO_STATE_DIR 设了但目录不存在 -> 出声说没快照"
+out=$( cd "$repo_s" && SDD_FULLAUTO_STATE_DIR="no-such-state-dir" bash "$PREPARE" 2>&1 ); rc=$?
+assert_exit 0 "$rc"
+assert_contains "$out" "does not exist"
+assert_eq "$(printf '%s\n' "$out" | sed -n 's/^WIP_STATE=//p' | head -1)" ""
+assert_contains "$out" "prepare OK"
+
 t_summary

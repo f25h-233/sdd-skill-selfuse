@@ -105,10 +105,12 @@ fa_wip_capture() {
 # 刻意**不**在还原路径上自动覆盖：那是恢复工具，不是"用旧快照盖掉你更新的工作"的工具。
 #
 # srcdir 不在仓库内 → 2（用法错）：成员名一旦不是仓库相对的，"还原到哪"就没有答案。
-# srcdir 不存在 → 0 且 stdout 为空行（"这一类东西没有"不是错误）。
+# srcdir 解析后就是仓库根、或里面还有 .git → 2：那是"把整个仓库打进备份"，不是快照工作目录。
+# srcdir 不存在 → 0 且 stdout 为空行 + 一条 fa_warn（"这一类东西没有"不是错误，但也不能
+#   与"你配的目录打错了"长得一模一样 —— 后者意味着什么都没快照）。
 # -> stdout tar 路径（或空行）；0 / 1 / 2 / 3
 fa_wip_pack_dir() {
-  local dest label srcdir name root rel tar_p
+  local dest label srcdir name root rel tar_p sres rres
   [ $# -eq 4 ] || return 2
   dest=$1
   label=$2
@@ -119,12 +121,35 @@ fa_wip_pack_dir() {
     ''|.|..) return 2 ;;
     *[!A-Za-z0-9._-]*) return 2 ;;
   esac
-  [ -d "$srcdir" ] || { printf '\n'; return 0; }
+  # 目录不存在 = 这个仓库没有 SDD 工作目录 = 没有东西会丢（空值进清单，契约不变）。
+  # 但**不出声是不行的**：`SDD_FULLAUTO_STATE_DIR` 打错一个字母时，"这一类东西没有"与
+  # "你配的那个目录没找到、什么都没快照"长得一模一样，而后者的代价是整份 SDD 工作目录
+  # （`parked.md` 那条人机通道）不在备份里（2026-09-22 复评实测：设了但不存在 = 静默 no-op）。
+  [ -d "$srcdir" ] || { fa_warn "state dir does not exist, nothing was snapshotted: $srcdir"; printf '\n'; return 0; }
   root=$(fa_repo_root) || return 1
   case "$srcdir" in
     "$root"/*) rel=${srcdir#"$root"/} ;;
     *) return 2 ;;
   esac
+  # `SDD_FULLAUTO_STATE_DIR=./` 会拼出 "$root/./"，rel 解析成 "."，于是 tar 把**整个仓库**
+  # 打进去（实测 47 个 .git/… 成员、无任何告警）：它不是"仓库根之外"，所以躲过了调用方
+  # 那条白名单（那条只挡绝对路径与 `..`）。判据落在**解析后的落点**上，不在拼写上。
+  sres=$( cd "$srcdir" 2>/dev/null && pwd -P ) || return 2
+  rres=$( cd "$root" 2>/dev/null && pwd -P ) || return 1
+  if [ "$(fa_path_fold "$sres")" = "$(fa_path_fold "$rres")" ]; then
+    fa_warn "state dir resolves to the repository root — refusing to pack the whole repo: $srcdir"
+    return 2
+  fi
+  case "$(fa_path_fold "$sres")" in
+    "$(fa_path_fold "$rres")/.git"|"$(fa_path_fold "$rres")/.git"/*)
+      fa_warn "state dir is inside this repo's .git — refusing to pack it: $srcdir"
+      return 2
+      ;;
+  esac
+  if [ -e "$sres/.git" ]; then
+    fa_warn "state dir contains a .git — refusing to pack it: $srcdir"
+    return 2
+  fi
   mkdir -p "$dest" 2>/dev/null || return 3
   [ -w "$dest" ] || return 3
   tar_p="$dest/$label.$name.tar"

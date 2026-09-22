@@ -78,11 +78,14 @@ tier2=""
 #
 # **按行遍历，不按词分割。** tier 路径来自用户配置（SDD_FULLAUTO_TIER1/2），它可以含
 # 空格、单引号、反斜杠 —— `D:\My Backups` 这类写法是常态。`for t in $(fa_tiers)` 会把
-# 它劈成两个词，而第二个词（形如 `Backups/<repo>` 的**相对**路径）照样被喂进
-# fa_tier_ensure；那里第一件事就是 `mkdir -p "$(dirname …)"`，于是**工作区里被造出
-# 一个空目录**。空目录不被 git 跟踪，`git status` 干净得像什么都没发生 —— 而
-# fa_tier_ensure 的"备份目录必须在工作区之外"这条判据已经被整个绕过去了。
-# 实测：TIER1="$sb/tier 1" 时仓库里多出 `1/` 与 `2/` 两个空目录，rc=3，git status 干净。
+# 它劈成两个词，而两个碎片照样被喂进 fa_tier_ensure：**截断的那一条会被当成真的 tier
+# 建出来**（`<base>/tier 1/repo` 劈成 `<base>/tier` 与 `1`，前者是一个能通过全部判据
+# 的"新 tier"，于是 prepare 把一个错的落点当成 tier1 用下去）。空目录不被 git 跟踪、
+# `git status` 干净得像什么都没发生。
+# 2026-09-22 之前还有第二种后果：fa_tier_ensure 先 `mkdir -p "$(dirname …)"` 再判，
+# 于是相对碎片（`1`、`Backups/<repo>`）在**工作区里**留下空目录（实测 `1/` 与 `2/`，
+# rc=3）。那条副作用已随判据前置修掉，但"碎片被当成 tier"这一条还在 —— 所以这里仍然
+# 逐行读。
 # `IFS= read -r` 逐行读：不分裂、不解释反斜杠。用进程替换而不是管道，是为了让循环体在
 # **当前 shell** 里跑 —— 管道的右侧是子 shell，tier1/tier2 的赋值会在那里丢掉。G6。
 tier2_anchor=$(fa_tier2_dir)
@@ -230,8 +233,32 @@ case "$state_dir" in
     state_tar=""
     ;;
   *)
-    state_tar=$(fa_wip_pack_dir "$tier2" "$label" "$root/$state_dir" "statedir") \
-      || { fa_die "SDD working dir snapshot failed ($root/$state_dir)"; exit 1; }
+    # 上面那条白名单挡的是**拼写**（绝对路径、`.`、`..`），而 `./`、`.//`、`x/./y`
+    # 这类拼写仍然是"仓库相对路径"，于是落到这里 —— 其中 `$root/./` 解析出来就是仓库根：
+    # 实测旧版本那时 tar 把**整个仓库**打进 statedir.tar（47 个 .git/… 成员、无任何
+    # 告警）。所以再判一次**解析后的落点**：落在仓库根、落在 .git 里、或里面还有 .git 的，
+    # 与上面同一条裁决（不猜、不静默、明说没快照），而不是打成一份"含整个仓库"的备份。
+    state_res=$( cd "$root/$state_dir" 2>/dev/null && pwd -P ) || state_res=""
+    root_res=$( cd "$root" && pwd -P ) || root_res=""
+    if [ -z "$state_res" ]; then
+      fa_warn "SDD_FULLAUTO_STATE_DIR does not exist (got [$state_dir]) — the SDD working dir is NOT snapshotted"
+      state_tar=""
+    elif [ "$state_res" = "$root_res" ]; then
+      fa_warn "SDD_FULLAUTO_STATE_DIR resolves to the repository root (got [$state_dir]) — refusing to pack the whole repo; the SDD working dir is NOT snapshotted"
+      state_tar=""
+    elif [ -e "$state_res/.git" ]; then
+      fa_warn "SDD_FULLAUTO_STATE_DIR contains a .git (got [$state_dir]) — refusing to pack it; the SDD working dir is NOT snapshotted"
+      state_tar=""
+    elif case "$state_res" in
+           "$root_res/.git"|"$root_res/.git"/*) true ;;
+           *) false ;;
+         esac; then
+      fa_warn "SDD_FULLAUTO_STATE_DIR is inside this repo's .git (got [$state_dir]) — refusing to pack it; the SDD working dir is NOT snapshotted"
+      state_tar=""
+    else
+      state_tar=$(fa_wip_pack_dir "$tier2" "$label" "$root/$state_dir" "statedir") \
+        || { fa_die "SDD working dir snapshot failed ($root/$state_dir)"; exit 1; }
+    fi
     ;;
 esac
 if [ -n "$state_tar" ]; then

@@ -258,4 +258,24 @@ assert_exit 0 "$rc"
 assert_eq "$(cat "$dash_repo/-dash.txt")" "dash"
 assert_eq "$(cat "$dash_repo/密钥.txt")" "cjk"
 
+# ---------- fa_wip_pack_dir 的落点判据 ----------
+# srcdir 的**解析落点**决定这枚 tar 是什么，而调用方的白名单只挡拼写（绝对路径、`..`）。
+t_begin "fa_wip_pack_dir: srcdir 解析成仓库根 -> 2（拒绝把整个仓库打进备份）"
+out=$( cd "$repo" && fa_wip_pack_dir "$dest" "rootpack" "$repo/./" "statedir" 2>/dev/null ); rc=$?
+assert_exit 2 "$rc"
+assert_eq "$out" ""
+
+t_begin "fa_wip_pack_dir: srcdir 里含 .git -> 2"
+out=$( cd "$repo" && fa_wip_pack_dir "$dest" "gpack" "$repo/.git" "statedir" 2>/dev/null ); rc=$?
+assert_exit 2 "$rc"
+assert_eq "$out" ""
+
+t_begin "fa_wip_pack_dir: srcdir 不存在 -> 仍是 0 + 空行，但必须出声（旧行为是静默 no-op）"
+out=$( cd "$repo" && fa_wip_pack_dir "$dest" "nopack" "$repo/nope-dir" "statedir" 2>/dev/null ); rc=$?
+assert_exit 0 "$rc"
+assert_eq "$out" ""
+err=$( cd "$repo" && fa_wip_pack_dir "$dest" "nopack" "$repo/nope-dir" "statedir" 2>&1 >/dev/null )
+assert_contains "$err" "does not exist"
+assert_no_file "$dest/nopack.statedir.tar"
+
 t_summary
