@@ -30,6 +30,23 @@ fa_repo_name() {
   basename "$r"
 }
 
+# 路径字符串比较用的大小写折叠。NTFS（本机）不区分大小写，而 `cd` + `pwd -P` 会把路径
+# **按你拼写的样子**原样还给你：`E:/TMP/.../TIER2/MYREPO/MYREPO.GIT` 与
+# `/e/tmp/.../tier2/myrepo/myrepo.git` 直比不相等（2026-09-22 实测判 FAIL），而它们是
+# 同一块盘上的同一个目录。换算成判决就是**一次假红挡住一次合法的无人值守会话** ——
+# 与 fa_tier*_dir 那句"字符串直比会假红"防的是同一类，只是那条覆盖了分隔符与盘符形态，
+# 没覆盖大小写。
+# 只在**确实不区分大小写**的平台上折叠：在区分大小写的文件系统上，两个只差大小写的
+# 路径是两个不同的目录，折叠会把它们看成一个（那是另一个方向的错误）。
+# 比较之前必须先把路径解析成物理形式（cd + pwd -P），否则折叠会让链接蒙混过关。
+fa_path_fold() {
+  [ $# -eq 1 ] || return 2
+  case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) printf '%s\n' "${1,,}" ;;
+    *)                    printf '%s\n' "$1" ;;
+  esac
+}
+
 # 离盘 tier。基目录不存在 = 该 tier 不可用（移动盘没插），不是错误。
 fa_tier1_dir() {
   local base name
@@ -88,7 +105,9 @@ fa_tier_marker_ok() {
 #   (a) 解析得成一个目录（远端指向不存在的路径 = 这条消息本身就是结论）；
 #   (b) 不在工作区之内 —— 在工作区里的"镜像"会被 `git add -A` 一起提交并推出去；
 #   (c) 就是本 tier 的 `<tier>/<repo>.git`（并且那个 tier 目录确为本仓库准备过）；
-#   (d) 是 bare 仓库，且 HEAD 指向一个**存在**的 ref。
+#   (d) 是 bare 仓库，且 HEAD 指向一个**存在、且确是一个提交**的对象（不是"这个名字
+#       解析得出来"—— 见下文 (d) 的实测三态）；
+#   (c2)(c3) 归属与双 tier 同一性（2026-09-22 复评追加，见下文）。
 # 为什么必须问全：只比 sha 的版本实测被一句配置满足 ——
 #   `git remote set-url backup-t2 <本仓库路径>` → `OK mirror-synced … (backup-t2=current)`、
 #   audit exit 0，而磁盘上**根本没有镜像**。一个恰含那个 sha 的目录（clone、worktree、
@@ -96,9 +115,20 @@ fa_tier_marker_ok() {
 # (d) 的后半是 2026-09-22 实测的另一种形态：`git init --bare` 的 HEAD 指向
 # init.defaultBranch（本机 = master），仓库分支是 main 时它指向一个不存在的 ref，
 # `git clone` 只打一行 warning、**exit 0**、产出一棵只有 .git/ 的空树。
+#
+# 2026-09-22 复评又实测出两种**判据本身**的失效形态，都修在这里：
+#   * (d) 问的是"这个名字解析得出来吗"，不是"它指的对象在不在、是不是提交"。objects 被
+#     清空、ref 指向一个 tree、ref 指向 odb 里没有的 sha —— 三态 `rev-parse --verify`
+#     全 rc=0 而 `git clone` 全失败。判据因此放行了一个**恢复不出来**的镜像，而 audit
+#     **从不演练镜像**（fa_mirror_drill 只从 prepare 调用）：早上 7 点照印
+#     `pass mirror-synced … backup-t2=current`。改用 `cat-file -e <ref>^{commit}`。
+#   * (c) 比的是解析后的路径字符串，于是 `<tier2>/<repo>.git` 被换成指向 <tier1> 镜像的
+#     junction 时两边解成同一个字符串、判据被自己满足，而磁盘上只有**一份**拷贝。
+#     于是 (c) 之后追加两条归属判据：镜像必须物理上在本 tier 目录之内，且两个 tier 不得
+#     解析到同一个物理目录。
 # -> stdout 空（通过）/ 原因（不通过）；0 / 1 / 2
 fa_mirror_check() {
-  local root rname url got want want_raw rn cmp bare hdr
+  local root rname url got want want_raw rn cmp bare hdr want_res other other_res
   [ $# -eq 3 ] || return 2
   root=$1
   rname=$2
@@ -111,6 +141,14 @@ fa_mirror_check() {
     printf '%s has no push URL — nothing would be mirrored\n' "$rname"
     return 1
   fi
+  # 相对 URL（手写进 config 的形态）：git 按**当时的 cwd** 解析它，于是同一个远端在仓库
+  # 根与子目录里得到两个答案（2026-09-22 实测：同一块盘，一条 rc=0、一条 rc=1）。判据必须
+  # 是它参数的函数（G7：任何 cwd 都能用），所以固定以仓库根为基准解析。prepare 写的永远
+  # 是绝对路径，这条只影响手写/被 GUI 改写的相对值。
+  case "$url" in
+    /*|//*|[A-Za-z]:[/\\]*) ;;
+    *) url="$root/$url" ;;
+  esac
   # (a) 归一化：git 交给我们的可能是 C:/… 形式（本机 MSYS 会把传给原生 git 的 POSIX
   # 路径翻成 Windows 形式），而 fa_tier*_dir 产出的是 /x/… 形式。字符串直比会假红。
   got=$( cd "$url" 2>/dev/null && pwd -P ) || got=""
@@ -118,9 +156,11 @@ fa_mirror_check() {
     printf '%s points at a path that is not a directory: %s\n' "$rname" "$url"
     return 1
   fi
-  # (b) 工作区之内
-  case "$got" in
-    "$root"|"$root"/*)
+  # (b) 工作区之内。同一块盘上大小写不同的拼写是**同一个目录**，所以这条也折叠后比 ——
+  # 判决两边都是"不通过"，但消息要说准是哪一种（"在工作区里面"与"不是本 tier 的镜像"
+  # 指向两条不同的修法）。
+  case "$(fa_path_fold "$got")" in
+    "$(fa_path_fold "$root")"|"$(fa_path_fold "$root")"/*)
       printf '%s lives INSIDE the working tree (%s) — that is the repository itself, not a backup\n' "$rname" "$got"
       return 1
       ;;
@@ -141,11 +181,47 @@ fa_mirror_check() {
   rn=$(fa_repo_name 2>/dev/null) || rn=""
   want_raw="${want%/}/$rn.git"
   cmp=$( cd "$want_raw" 2>/dev/null && pwd -P ) || cmp="$want_raw"
-  if [ "$got" != "$cmp" ]; then
+  # 比之前先折叠大小写（fa_path_fold）：本机 NTFS 上 `E:/TMP/…/MYREPO.GIT` 与
+  # `/e/tmp/…/myrepo.git` 是同一个目录，直比会假红。两侧都已解析成物理路径，所以折叠
+  # 不会把两个**不同的**目录看成一个。
+  if [ "$(fa_path_fold "$got")" != "$(fa_path_fold "$cmp")" ]; then
     printf '%s points at %s, not at this tier'\''s mirror %s\n' "$rname" "$got" "$cmp"
     return 1
   fi
-  # (d) bare + HEAD 能解析
+  # (c2) 归属：解出来的镜像必须**物理上**落在本 tier 目录之内。上一问比的是两个解析后的
+  # 路径字符串，于是 `<tier2>/<repo>.git` 换成一条指向 <tier1> 镜像的 junction 时，两边
+  # 解成同一个字符串、判据被自己满足 —— 而磁盘上只有**一份**拷贝，两个 tier 号称的
+  # "双写"塌成一份（2026-09-22 实测 rc=0；指向第三处盘上目录的同型 junction 同样 rc=0）。
+  # 合法的 junction 不受影响：整个 tier 基目录、或整个 <tier>/<repo> 被 `mklink /J` 挪到
+  # 别的盘时，镜像仍然在本 tier 解析出的目录**之内**。
+  want_res=$( cd "$want" 2>/dev/null && pwd -P ) || want_res=""
+  if [ -z "$want_res" ]; then
+    printf '%s: cannot resolve this tier'\''s own dir %s\n' "$rname" "$want"
+    return 1
+  fi
+  case "$(fa_path_fold "$got")" in
+    "$(fa_path_fold "$want_res")"/*) ;;
+    *)
+      printf '%s resolves to %s, which is NOT inside this tier'\''s storage (%s) — the copy on disk belongs to somewhere else, so this tier holds no backup of its own\n' "$rname" "$got" "$want_res"
+      return 1
+      ;;
+  esac
+  # (c3) 两个 tier 不得是同一个物理目录：它们存在的理由就是"整块盘挂掉时还有另一份"。
+  # tier 基目录被换成指向另一个 tier 的 junction（`mklink /J <tier2> <tier1>`）时，(c) 与
+  # (c2) 都满足、两行 mirror-synced 都印 =current，而磁盘上只有一份。
+  other=""
+  case "$rname" in
+    backup-t1) other=$(fa_tier2_dir 2>/dev/null) || other="" ;;
+    backup-t2) other=$(fa_tier1_dir 2>/dev/null) || other="" ;;
+  esac
+  if [ -n "$other" ]; then
+    other_res=$( cd "$other" 2>/dev/null && pwd -P ) || other_res=""
+    if [ -n "$other_res" ] && [ "$(fa_path_fold "$want_res")" = "$(fa_path_fold "$other_res")" ]; then
+      printf '%s: this tier and the other tier resolve to the same physical directory (%s) — one disk loss would take both copies; the two tiers must not be one mirror\n' "$rname" "$other_res"
+      return 1
+    fi
+  fi
+  # (d) bare + HEAD 指向一个存在且是提交的对象
   bare=$(git -C "$got" rev-parse --is-bare-repository 2>/dev/null)
   if [ "$bare" != "true" ]; then
     printf '%s is not a bare repository (rev-parse --is-bare-repository=[%s])\n' "$rname" "$bare"
@@ -153,11 +229,31 @@ fa_mirror_check() {
   fi
   hdr=$(git -C "$got" symbolic-ref --quiet HEAD 2>/dev/null)
   if [ -z "$hdr" ]; then
-    printf '%s has a detached HEAD (not a symbolic ref) — a clone of it cannot produce a working tree\n' "$rname"
+    # 两种成因分开说。分离头指针（HEAD 里直接写着 sha）是一回事；HEAD 的 ref 文件在、
+    # 但读不出内容（实测：refs/heads/main 被截断成 0 字节时 `git symbolic-ref HEAD`
+    # 报 "No such ref: HEAD"，而 HEAD 文件本身完好）是另一回事 —— 一句"detached HEAD"
+    # 会把后者送去查一个**不存在**的分离头指针。`rev-parse --verify HEAD` 能分开它们：
+    # 分离头指针解析得出来，HEAD 读不出内容时两边都解析不出来。
+    if git -C "$got" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+      printf '%s has a detached HEAD (not a symbolic ref) — a clone of it cannot produce a working tree\n' "$rname"
+    else
+      printf '%s has a HEAD that does not resolve at all — its ref file is missing, empty or unreadable, so git cannot name a branch to check out\n' "$rname"
+    fi
     return 1
   fi
-  if ! git -C "$got" rev-parse --verify --quiet "$hdr" >/dev/null 2>&1; then
-    printf '%s has HEAD -> %s, which does not exist — git clone of it prints a warning, exits 0, and hands back an EMPTY working tree\n' "$rname" "$hdr"
+  # 判据是"<ref> 指的对象**在且是提交**"，不是"<ref> 这个名字解析得出来"。
+  # `rev-parse --verify <ref>` 对下列三态全部 rc=0（2026-09-22 实测），而 `git clone`
+  # 三种都失败：objects 被清空（refs 完好）、ref 指向一个 tree、ref 指向 odb 里没有的
+  # sha。`cat-file -e <ref>^{commit}` 问的才是对象。
+  if ! git -C "$got" cat-file -e "$hdr^{commit}" >/dev/null 2>&1; then
+    # 两种成因分开说：名字解析得出来而对象不在/不是提交（上面三态），与 ref 本身不存在
+    # （init.defaultBranch 的经典形态：HEAD -> refs/heads/master 而分支叫 main）——
+    # 修法不同，且后者是 `git clone` exit 0 交付空树的那种。
+    if git -C "$got" rev-parse --verify --quiet "$hdr" >/dev/null 2>&1; then
+      printf '%s has HEAD -> %s, which names an object that is missing or is not a commit — git clone of it cannot produce a working tree\n' "$rname" "$hdr"
+    else
+      printf '%s has HEAD -> %s, which does not exist — git clone of it prints a warning, exits 0, and hands back an EMPTY working tree\n' "$rname" "$hdr"
+    fi
     return 1
   fi
   return 0
@@ -308,18 +404,41 @@ fa_origin_push_state() {
 #     所以必须在此拦死，而不是写进文档靠人自觉。
 #  2) 目录已属于另一个仓库 —— 两个同名仓库会互相覆盖备份。
 fa_tier_ensure() {
-  local dir expected actual parent
+  local dir expected actual probe tail base nxt
   [ $# -eq 1 ] || return 2
   dir=$1
   expected=$(fa_repo_root) || return 1
 
-  # 归一化（目录可能尚不存在，所以归一化其父目录）
-  parent=$(dirname "$dir")
-  mkdir -p "$parent" 2>/dev/null || return 3
-  dir="$( cd "$parent" && pwd -P )/$(basename "$dir")"
+  # 归一化（目录可能尚不存在）—— **归一化的过程本身不得创建任何东西**。
+  # 旧实现在这里 `mkdir -p "$(dirname "$dir")"`，于是 `fa_tier_ensure <root>/x/y` 判决
+  # 是对的（3），却在仓库里留下了一个空的 `x/`（实测）：护栏在工作区里留下了副作用，
+  # 正是它自己声称要防的那类事，而且看不出来（空目录，`git status` 干净）。
+  # 所以改成向上找**最深的已存在祖先**（纯读），只归一化它，再把剩下的组件接回去。
+  probe=$dir
+  tail=""
+  while [ ! -e "$probe" ]; do
+    tail="$(basename "$probe")${tail:+/$tail}"
+    nxt=$(dirname "$probe")
+    [ "$nxt" != "$probe" ] || break
+    probe=$nxt
+  done
+  if [ -e "$probe" ]; then
+    base=$( cd "$probe" 2>/dev/null && pwd -P ) || return 3
+    if [ -n "$tail" ]; then
+      case "$base" in
+        */) dir="$base$tail" ;;
+        *)  dir="$base/$tail" ;;
+      esac
+    else
+      dir=$base
+    fi
+  fi
 
-  case "$dir" in
-    "$expected"|"$expected"/*)
+  # 大小写折叠后再判（fa_path_fold）：NTFS 上 `pwd -P` 把路径按拼写还回来，
+  # `E:/…/WORK/MYREPO/x` 与解析出的 `/e/…/work/myrepo` 直比不相等 —— 那会让这条护栏
+  # 在**工作区里**放行并建出目录来。
+  case "$(fa_path_fold "$dir")" in
+    "$(fa_path_fold "$expected")"|"$(fa_path_fold "$expected")"/*)
       fa_warn "backup dir must live outside the working tree: $dir"
       return 3
       ;;
