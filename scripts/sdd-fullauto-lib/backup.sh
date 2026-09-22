@@ -78,7 +78,7 @@ fa_backup_drill() {
 # 演练失败的原因必须到人眼前：静默返回 6 会让"镜像压根克隆不动"与"克隆得动但 HEAD
 # 不对"长得一模一样，而两者的处置完全不同。前缀与 common.sh 的 fa_warn 同形
 # （backup.sh 不 source common.sh，所以不复用它）。
-_fa_mirror_drill_note() { printf '[sdd-fullauto] mirror drill: %s\n' "$*" >&2; }
+_fa_drill_note() { printf '[sdd-fullauto] mirror drill: %s\n' "$*" >&2; }
 
 # 镜像恢复演练：bare 镜像 → clone 出真实的树 → fsck --full → HEAD 与期望值比对。
 # 成功时打印复原出来的 HEAD sha。0 / 2 / 6
@@ -109,39 +109,77 @@ fa_mirror_drill() {
   want=$3
   [ -n "$mirror" ] || return 2
   [ -n "$want" ] || return 2
-  [ -d "$mirror" ] || { _fa_mirror_drill_note "not a directory: $mirror"; return 6; }
+  [ -d "$mirror" ] || { _fa_drill_note "not a directory: $mirror"; return 6; }
   bare=$(git -C "$mirror" rev-parse --is-bare-repository 2>/dev/null)
   if [ "$bare" != "true" ]; then
-    _fa_mirror_drill_note "not a bare repository (rev-parse --is-bare-repository=[$bare]): $mirror"
+    _fa_drill_note "not a bare repository (rev-parse --is-bare-repository=[$bare]): $mirror"
     return 6
   fi
   mkdir -p "$tmpdir" 2>/dev/null || {
-    _fa_mirror_drill_note "cannot create the scratch dir: $tmpdir"
+    _fa_drill_note "cannot create the scratch dir: $tmpdir"
     return 6
   }
   rm -rf "$tmpdir/drill" 2>/dev/null
   if ! err=$(git clone --quiet "$mirror" "$tmpdir/drill" 2>&1); then
-    _fa_mirror_drill_note "clone FAILED: git said: ${err:-<no output>}"
+    _fa_drill_note "clone FAILED: git said: ${err:-<no output>}"
     return 6
   fi
   if ! git -C "$tmpdir/drill" fsck --full >/dev/null 2>&1; then
-    _fa_mirror_drill_note "the clone does not pass fsck --full"
+    _fa_drill_note "the clone does not pass fsck --full"
     return 6
   fi
   # 解析不出 HEAD（坏 refs、空仓库）与"HEAD 解析成别的提交"分开报：前者是"镜像不能
   # 用"，后者是"镜像落后"。这里的判据是前者，落后的判决归 mirror-synced。
   if ! got=$(git -C "$tmpdir/drill" rev-parse --verify --quiet HEAD 2>/dev/null); then
-    _fa_mirror_drill_note "the clone has no resolvable HEAD — a clone of this mirror cannot produce a working tree"
+    _fa_drill_note "the clone has no resolvable HEAD — a clone of this mirror cannot produce a working tree"
     return 6
   fi
   if [ "$got" != "$want" ]; then
-    _fa_mirror_drill_note "restored HEAD [$got] does not match the expected [$want]"
+    _fa_drill_note "restored HEAD [$got] does not match the expected [$want]"
     return 6
   fi
   n=$( cd "$tmpdir/drill" 2>/dev/null && ls -A 2>/dev/null | grep -c -vx '.git' ) || n=0
   case "$n" in ''|*[!0-9]*) n=0 ;; esac
   if [ "$n" -eq 0 ]; then
-    _fa_mirror_drill_note "the clone checked out an EMPTY working tree (only .git/) — the mirror's HEAD points at a ref that does not exist; git prints 'remote HEAD refers to nonexistent ref' and still exits 0"
+    _fa_drill_note "the clone checked out an EMPTY working tree (only .git/) — the mirror's HEAD points at a ref that does not exist; git prints 'remote HEAD refers to nonexistent ref' and still exits 0"
+    return 6
+  fi
+  printf '%s\n' "$got"
+  return 0
+}
+
+# 廉价可恢复性探测：clone + fsck --full + 工作树非空，**不比对 HEAD**。
+# 成功时打印复原出来的 HEAD sha。0 / 2 / 6
+#
+# 与 fa_backup_drill 的分工：drill 回答"这份备份是不是**你要的那一份**"（HEAD 与期望
+# 值相符），只能由 prepare/preflight 在"树还没动"的时刻问；probe 回答"这份**文件**还能
+# 不能恢复"，整夜之后仍然可问 —— bundle 停在 prepare 时刻，与当天的 HEAD 本来就不该
+# 相等，所以 audit 里绝不能拿 HEAD 去比。audit 此前**什么都没有**：`bundle-fresh` 只看
+# mtime，于是一个被截断、被写坏、或者只是被 `touch` 过的 bundle 照样"新鲜"到早上。
+fa_backup_probe() {
+  local bundle tmpdir got err n
+  [ $# -eq 2 ] || return 2
+  bundle=$1
+  tmpdir=$2
+  [ -f "$bundle" ] || return 6
+  mkdir -p "$tmpdir" 2>/dev/null || return 6
+  rm -rf "$tmpdir/probe" 2>/dev/null
+  if ! err=$(git clone --quiet "$bundle" "$tmpdir/probe" 2>&1); then
+    _fa_drill_note "bundle probe: clone FAILED for ${bundle##*/}: ${err:-<no output>}"
+    return 6
+  fi
+  git -C "$tmpdir/probe" fsck --full >/dev/null 2>&1 || {
+    _fa_drill_note "bundle probe: the clone does not pass fsck --full: ${bundle##*/}"
+    return 6
+  }
+  got=$(git -C "$tmpdir/probe" rev-parse --verify --quiet HEAD 2>/dev/null) || {
+    _fa_drill_note "bundle probe: the clone has no resolvable HEAD: ${bundle##*/}"
+    return 6
+  }
+  n=$( cd "$tmpdir/probe" 2>/dev/null && ls -A 2>/dev/null | grep -c -vx '.git' ) || n=0
+  case "$n" in ''|*[!0-9]*) n=0 ;; esac
+  if [ "$n" -eq 0 ]; then
+    _fa_drill_note "bundle probe: the clone checked out an EMPTY working tree: ${bundle##*/}"
     return 6
   fi
   printf '%s\n' "$got"

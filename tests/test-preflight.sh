@@ -300,9 +300,89 @@ run_pf "$repoL"
 assert_exit 9 "$rc"
 assert_contains "$out" "FAIL mirror-synced "
 assert_contains "$out" "backup-t2"
+# **这一条才是 --push 那一半的证据**：详情里出现的必须是 push 目的地（decoy），因为
+# fetch URL 那边是一份**同步的**真镜像 —— 读 fetch URL 的版本在这里会印 OK，整条断言
+# 就红了。（2026-09-22 起这条 FAIL 的成因同时还有"decoy 不是本 tier 的镜像"，
+# 所以下面再补一条同成因的断言，免得将来有人以为这里测的只是路径校验。）
+assert_contains "$out" "decoy.git"
+assert_contains "$out" "do not point at a usable mirror"
 ( cd "$repoL" && git config --unset "url.$sandbox/decoy.git.pushInsteadOf" ) >/dev/null 2>&1
 run_pf "$repoL"
 assert_exit 0 "$rc"
+
+# ---- 镜像判据的另外三问（F1 / Critical）----
+# 旧判据只做两件事：读 remote URL、去那里比 sha。于是
+#   `git remote set-url backup-t2 <本仓库自身>`
+# 就满足了它：实测印 `OK mirror-synced … (backup-t2=current)`、exit 0，而磁盘上**根本
+# 没有镜像**。下面每一条都对着四问里的一问，且都在同一个夹具上"指回去就转绿"——
+# 证明红的是这一问，不是夹具坏了。
+t_begin "preflight: backup-t2 指向本仓库自身 -> mirror-synced FAIL（旧判据在这里通过）"
+u_b2=$( cd "$repoL" && git remote get-url backup-t2 2>/dev/null )
+( cd "$repoL" && git remote set-url backup-t2 "$repoL" ) >/dev/null 2>&1
+# 带外核实：那个"远端"确实含本地 HEAD 的 sha —— 只比 sha 的判据必过，红只可能来自新判据
+assert_eq "$( git -C "$repoL" rev-parse --verify --quiet "$( git -C "$repoL" symbolic-ref --quiet HEAD )" )" \
+          "$( git -C "$repoL" rev-parse HEAD )"
+run_pf "$repoL"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL mirror-synced "
+assert_contains "$out" "INSIDE the working tree"
+( cd "$repoL" && git remote set-url backup-t2 "$u_b2" ) >/dev/null 2>&1
+run_pf "$repoL"; assert_exit 0 "$rc"
+
+t_begin "preflight: 远端指向一个**别处**的 bare 目录 -> mirror-synced FAIL（路径不是本 tier 的）"
+other="$sandbox/other-bare.git"; rm -rf "$other"
+git init --quiet --bare "$other" >/dev/null 2>&1
+( cd "$repoL" && git remote set-url backup-t2 "$other" ) >/dev/null 2>&1
+run_pf "$repoL"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL mirror-synced "
+assert_contains "$out" "not at this tier"
+( cd "$repoL" && git remote set-url backup-t2 "$u_b2" ) >/dev/null 2>&1
+run_pf "$repoL"; assert_exit 0 "$rc"
+
+t_begin "preflight: 镜像位置被换成**非 bare** 的仓库 -> mirror-synced FAIL（路径对、形态不对）"
+# 路径完全正确（就是 <tier2>/<repo>/<repo>.git）、tier 标记也在，唯一的问题是它不是
+# bare 仓库 —— 于是"它是不是镜像"只能靠 bare 那一问判。这也是真实形态：把镜像目录
+# 换成一份普通 clone/工作区，`git push --mirror` 会往一个有人正在编辑的工作区里推。
+# HEAD 放在**另一个分支**上（-b elsewhere）：否则 git 会拒绝对"当前已检出的分支"
+# 推送（receive.denyCurrentBranch 的默认值），失败点就前移到第 3 步的 push 上，
+# 这条用例就不再是它声称要测的东西了。
+rm -rf "$u_b2"
+mkdir -p "$u_b2"
+( cd "$u_b2" && git init -q -b elsewhere && git config user.email a@b.c && git config user.name t \
+  && printf 'x\n' > f.txt && git add -A && git commit -qm f ) >/dev/null 2>&1
+run_pf "$repoL"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL mirror-synced "
+assert_contains "$out" "not a bare repository"
+# 边界（如实钉住，不是期望）：prepare **不会**替你删掉那个目录 —— 准备步骤里没有
+# "rm -rf 用户磁盘上的东西"这种破坏性原语。它会在第 3 步就拒绝（exit 3）：prepare 先把
+# 镜像的 HEAD 指到被镜像的分支，而往一个"当前已检出该分支"的非 bare 仓库推送，git 会
+# 直接拒绝（receive.denyCurrentBranch 的默认值）—— 那正是"这个目录不是镜像"的现场
+# 证明。删掉之后重跑才恢复。
+prep_out=$( cd "$repoL" && bash "$PREPARE" 2>&1 ); prep_rc=$?
+if [ "$prep_rc" -eq 0 ]; then
+  t_fail "prepare 竟然接受了非 bare 的镜像目录"
+else
+  t_ok
+fi
+assert_contains "$prep_out" "step 3"
+# 判据是 git 自己那句话，不是我们替它编的诊断：它说的就是"拒绝对已检出的分支推送"
+assert_contains "$prep_out" "refusing to update checked out branch"
+assert_not_contains "$prep_out" "prepare OK"
+rm -rf "$u_b2"
+prep_repo "$repoL"
+run_pf "$repoL"; assert_exit 0 "$rc"
+
+t_begin "preflight: 镜像的 HEAD 指向不存在的 ref -> mirror-synced FAIL（clone 只得空树）"
+r_b2=$( git -C "$u_b2" symbolic-ref --quiet HEAD 2>/dev/null )
+git -C "$u_b2" symbolic-ref HEAD refs/heads/sdd-no-such-branch >/dev/null 2>&1
+run_pf "$repoL"
+assert_exit 9 "$rc"
+assert_contains "$out" "FAIL mirror-synced "
+assert_contains "$out" "does not exist"
+git -C "$u_b2" symbolic-ref HEAD "$r_b2" >/dev/null 2>&1
+run_pf "$repoL"; assert_exit 0 "$rc"
 
 # ---- 夹具 1c：从没插过盘（prepare 时 tier1 基目录就不存在）----
 repoT=$(make_tmp_repo)

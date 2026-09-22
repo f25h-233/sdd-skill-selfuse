@@ -388,4 +388,94 @@ else
   t_fail "夹具没造出来：无法把仓库移到带空格的目录"
 fi
 
+# ===========================================================================
+# 夹具 H：镜像判据不只看 sha（F1 / Critical）
+# 旧判据做两件事：读 `git remote get-url <r>`，再去那个路径里比 sha。于是
+#   `git remote set-url backup-t2 <本仓库自身>`
+# 就满足了它 —— 实测印 `OK mirror-synced … (backup-t2=current)`、exit 0，而磁盘上**根本
+# 没有镜像**（任何恰好含那个 sha 的目录都行：clone、worktree、fetch 中转）。
+# 判据必须是四问：在工作区之外、等于本 tier 的 <tier>/<repo>.git、是 bare、HEAD 指向一个
+# 存在的 ref（最后一条是 2026-09-22 实测的"克隆出空树"形态）。
+# ===========================================================================
+repoH=$(make_tmp_repo)
+nameH=$(basename "$repoH")
+baseH=$(git -C "$repoH" rev-parse HEAD)
+( cd "$repoH" && printf 'def test_h():\n    assert 7 == 7\n' > h.py && git add -A && git commit -qm "task 1" ) >/dev/null 2>&1
+( cd "$repoH" && bash "$PREPARE" ) >/dev/null 2>&1
+
+t_begin "audit: 夹具 H 的基线是全绿（下面几条 FAIL 才有的对照）"
+audit "$repoH" "$baseH" --tasks 1
+assert_contains "$out" "OK mirror-synced "
+assert_contains "$out" "OK bundle-fresh "
+assert_not_contains "$out" "FAIL "
+assert_exit 0 "$rc"
+
+t_begin "audit: backup-t2 指向**本仓库自身** → FAIL mirror-synced（旧判据在这里恰好通过）"
+murl_save=$( cd "$repoH" && git remote get-url backup-t2 2>/dev/null )
+( cd "$repoH" && git remote set-url backup-t2 "$repoH" ) >/dev/null 2>&1
+# 带外核实：那个"远端"里确实有本地 HEAD 那个 sha —— 也就是说**只比 sha 的判据必过**，
+# 这条 FAIL 只可能来自"这个路径不是镜像"的新判据。少了这一条，断言可能是空转。
+assert_eq "$( git -C "$repoH" rev-parse --verify --quiet "$( git -C "$repoH" symbolic-ref --quiet HEAD )" )" \
+          "$( git -C "$repoH" rev-parse HEAD )"
+audit "$repoH" "$baseH" --tasks 1
+assert_contains "$out" "FAIL mirror-synced "
+assert_not_contains "$out" "OK mirror-synced "
+assert_contains "$out" "INSIDE the working tree"      # 成因必须到人眼前
+assert_exit 10 "$rc"
+( cd "$repoH" && git remote set-url backup-t2 "$murl_save" ) >/dev/null 2>&1
+
+t_begin "audit: 远端指向一个不存在的路径 → FAIL mirror-synced；指回去就转绿"
+( cd "$repoH" && git remote set-url backup-t2 "$sandbox/no-such-dir.git" ) >/dev/null 2>&1
+audit "$repoH" "$baseH" --tasks 1
+assert_contains "$out" "FAIL mirror-synced "
+assert_contains "$out" "not a directory"
+assert_exit 10 "$rc"
+( cd "$repoH" && git remote set-url backup-t2 "$murl_save" ) >/dev/null 2>&1
+audit "$repoH" "$baseH" --tasks 1
+assert_contains "$out" "OK mirror-synced "
+assert_exit 0 "$rc"
+
+t_begin "audit: 镜像的 HEAD 指向不存在的 ref → FAIL mirror-synced（克隆它只得一棵空树）"
+# prepare 之后镜像的 HEAD 已经指向被镜像的分支；这里把它改回 init.defaultBranch 那个
+# 不存在的 ref，复现的就是"git clone 打印一行 warning、exit 0、树里只有 .git/"。
+murl=$( cd "$repoH" && git remote get-url backup-t2 2>/dev/null )
+git -C "$murl" symbolic-ref HEAD refs/heads/sdd-no-such-branch >/dev/null 2>&1
+audit "$repoH" "$baseH" --tasks 1
+assert_contains "$out" "FAIL mirror-synced "
+assert_contains "$out" "does not exist"
+assert_exit 10 "$rc"
+git -C "$murl" symbolic-ref HEAD "$( cd "$repoH" && git symbolic-ref --quiet HEAD )" >/dev/null 2>&1
+audit "$repoH" "$baseH" --tasks 1
+assert_contains "$out" "OK mirror-synced "
+assert_exit 0 "$rc"
+
+t_begin "audit: tier 目录属于别的仓库 → FAIL bundle-fresh（不再对着别人的 bundle 报 OK）"
+tier2H="$SDD_FULLAUTO_TIER2/$nameH"
+cp "$tier2H/.repo-root" "$sandbox/repo-root-h.bak" 2>/dev/null
+printf '/somewhere/else\n' > "$tier2H/.repo-root"
+audit "$repoH" "$baseH" --tasks 1
+assert_contains "$out" "FAIL bundle-fresh"
+assert_contains "$out" "belongs to another repo"
+assert_not_contains "$out" "OK bundle-fresh"
+assert_exit 10 "$rc"
+cp "$sandbox/repo-root-h.bak" "$tier2H/.repo-root" 2>/dev/null
+
+t_begin "audit: 最新 bundle 被截断（mtime 仍然新鲜）→ FAIL bundle-fresh，绝不印 OK"
+# N-1 实测在册：截断到 100 字节的 bundle 照样过 `git bundle verify`（rc=0），只有真
+# clone 才报 early EOF。旧判据只看 mtime —— `touch` 一下它就"新鲜"到早上；现在每次
+# audit 都会 clone 一次那份最新 bundle。
+newestH=$(ls -t "$tier2H"/*.bundle 2>/dev/null | head -1)
+if [ -n "$newestH" ] && [ -f "$newestH" ]; then
+  head -c 100 "$newestH" > "$newestH.cut" 2>/dev/null && mv "$newestH.cut" "$newestH"
+  audit "$repoH" "$baseH" --tasks 1
+  # 这一句**只可能来自"年龄通过了、可恢复性没过"那条分支**（措辞是那一支专有的）：
+  # 同一个文件的 mtime 刚被 mv 刷新，年龄判据只会更"新鲜"，所以这条 FAIL 来自内容。
+  assert_contains "$out" "FAIL bundle-fresh"
+  assert_contains "$out" "recent but NOT restorable"
+  assert_not_contains "$out" "OK bundle-fresh"
+  assert_exit 10 "$rc"
+else
+  t_fail "夹具没造出来：tier2 里没有 bundle（$tier2H）"
+fi
+
 t_summary

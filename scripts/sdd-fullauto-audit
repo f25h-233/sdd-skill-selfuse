@@ -5,19 +5,36 @@
 # evidence. If they disagree, believe this script.
 #
 # Nothing here trusts anything the session wrote: every check reads git or the
-# filesystem directly, and mirror-synced reaches a backup that lives OUTSIDE
-# the working tree.
+# filesystem directly.
 #
-# DO NOT claim more than that. "Outside the working tree" is NOT "out of reach":
-# `git remote -v` prints the mirror's absolute path, so a session can delete it
-# as easily as any other directory. Measured 2026-09-17 — an earlier draft of
-# this comment said "where a session cannot rewrite it", which was simply false.
-# What this check buys is DETECTION (the mirror is gone or stale), not
-# prevention. Prevention needs a different OS account, a snapshot, or an
-# off-machine copy — none of which M1 provides.
+# WHAT mirror-synced ACTUALLY PROVES — and what it does not. Say this precisely;
+# an earlier draft of this paragraph said the mirror "lives OUTSIDE the working
+# tree", then a later one "where a session cannot rewrite it". Both were wrong
+# as guarantees, and the first one is still wrong as a *check*: reading a remote
+# URL proves nothing about where it points. Since 2026-09-22 the check verifies
+# the target itself (see fa_mirror_check): outside the working tree, equal to
+# this tier's <tier>/<repo>.git, a bare repository, HEAD pointing at a ref that
+# exists. Measured before that fix: `git remote set-url backup-t2 <this repo>`
+# printed `OK mirror-synced … (backup-t2=current)` and the audit exited 0 with
+# no mirror on disk at all.
 #
-# CHECKS (8): fsck, worktree, mirror-synced, mirror-log, bundle-fresh, secrets,
-# commit-count, no-removed-tests.
+# So: the check proves "the mirror at the configured path is a real, clonable,
+# up-to-date mirror". It does NOT prove the session could not have deleted or
+# rewritten it — `git remote -v` prints that path, and a session can `rm -rf` it
+# or `git push --force` into it as easily as any other directory. What this buys
+# is DETECTION (the mirror is gone, foreign, or stale), not prevention.
+# Prevention needs a different OS account, a snapshot, or an off-machine copy —
+# none of which M1 provides.
+#
+# CHECKS (11): fsck, worktree, mirror-synced, mirror-log, bundle-fresh, secrets,
+# commit-count, no-removed-tests, hook-integrity, hooks-path, origin-locked.
+# The last three are the two protections the design leans on (the mirror hook's
+# integrity and the origin lockout). SPEC.md D3:89 promises the audit detects a
+# tampered hook; before this the audit had no hook check at all, so a session
+# that ran `git remote set-url --push origin <the real URL>` (the original value
+# is sitting in origin-push-url.bak) left all 8 checks green in the morning.
+# preflight proves those two were in place *before* the session; the audit is
+# the only thing that can say whether they still were *after* it.
 # no-removed-tests also covers no-weakened-asserts: a rewritten assertion line
 # produces a '-' line next to its '+' line, so one diff view catches both — the
 # plan lists them separately to make that coverage visible, not to ask for two
@@ -158,6 +175,19 @@ done <<EOF
 $remote_list
 EOF
 
+# tier1 是离盘 tier：基目录不在位（移动盘没插）时，backup-t1 既不落后也不算失效 ——
+# "它不在"不是缺陷。这与 preflight 的判据**必须同源**：两个工具验的是同一份磁盘，
+# 一个说"少了备份"、另一个说"没事"会让人不知道该信谁（preflight 的 mirror-synced 有
+# 同一段三档逻辑，措辞也一致）。tier1 不在位这件事要出现在详情里，读者才知道它被
+# 考虑过，而不是被漏掉。
+tier1_dir_a=$(fa_tier1_dir 2>/dev/null); tier1_rc_a=$?
+tier1_here_a=0
+if [ "$tier1_rc_a" -eq 0 ] && [ -n "$tier1_dir_a" ]; then tier1_here_a=1; fi
+t1_note_a=""
+if [ "$tier1_here_a" -eq 0 ]; then
+  t1_note_a=" (tier1 base absent — off-drive mirror not judged)"
+fi
+
 if [ -z "$mirrors" ]; then
   fail mirror-synced "no backup-t1/backup-t2 remote: nothing would be mirrored"
 else
@@ -170,10 +200,27 @@ else
   else
     synced=0
     detail=""
+    notmirror=""
     for r in $mirrors; do
-      m=$(git -C "$root" remote get-url "$r" 2>/dev/null)
-      ms=""
-      [ -n "$m" ] && ms=$(git -C "$m" rev-parse --verify --quiet "$branch_ref" 2>/dev/null)
+      if [ "$r" = "backup-t1" ] && [ "$tier1_here_a" -eq 0 ]; then
+        detail="$detail $r=skipped(off-drive absent)"
+        continue
+      fi
+      # 取 URL 用 `--push`（与 preflight 同一裁决，F8）：镜像的用途就是接住 push，
+      # `url.<base>.pushInsteadOf` 会把 push 重定向到别处，读 fetch URL 就是去检一个
+      # 根本收不到提交的目录 —— 两个工具会在同一个合法配置下给出相反判决。
+      m=$(git -C "$root" remote get-url --push "$r" 2>/dev/null)
+      # 判据不只是"那个目录里的 sha 对不对"，还包括"那个目录是不是一个真镜像"：
+      # 只比 sha 的版本被 `git remote set-url backup-t2 <本仓库自身>` 一句话满足
+      # （实测：印 OK、exit 0，而磁盘上没有镜像）。详见 fa_mirror_check。
+      why=$(fa_mirror_check "$root" "$r" "$m"); why_rc=$?
+      if [ "$why_rc" -ne 0 ]; then
+        # "不是镜像"与"镜像是旧的"分开报：前者是配置被改（或指向了别的东西），
+        # 后者是备份落后。合成一句话会让人去查盘，而该查的是配置。
+        notmirror="$notmirror $r($why)"
+        continue
+      fi
+      ms=$(git -C "$m" rev-parse --verify --quiet "$branch_ref" 2>/dev/null)
       if [ -n "$ms" ] && [ "$ms" = "$local_sha" ]; then
         synced=1
         detail="$detail $r=current"
@@ -181,10 +228,15 @@ else
         detail="$detail $r=${ms:-missing}"
       fi
     done
-    if [ "$synced" -eq 1 ]; then
-      pass mirror-synced "$branch_ref=$local_sha (${detail# })"
+    # "指向的东西不是镜像"一律 FAIL，**不看另一份是否跟上了**：这不是"落后"，
+    # 而是配置被改过 —— 只看"至少一份跟上了"会让改了 backup-t2 的会话在 tier1
+    # 恰好健康时照样拿到一屏绿。
+    if [ -n "$notmirror" ]; then
+      fail mirror-synced "remote(s) do not point at a usable mirror:$notmirror${t1_note_a}"
+    elif [ "$synced" -eq 1 ]; then
+      pass mirror-synced "$branch_ref=$local_sha (${detail# }${t1_note_a})"
     else
-      fail mirror-synced "no mirror holds $branch_ref=$local_sha:${detail}"
+      fail mirror-synced "no mirror holds $branch_ref=$local_sha:${detail}${t1_note_a}"
     fi
   fi
 fi
@@ -307,12 +359,35 @@ else
 fi
 
 # --- bundle-fresh ---
+# 三件事，缺一条这条检查就可能报一份它证不出来的平安：
+#
+# 1) **身份**：tier 目录必须确为**本仓库**准备过（.repo-root 标记，fa_tier_ensure 写）。
+#    audit 此前一次都没读过它 —— 同名仓库（或同名目录）下，这里可能在读**另一个仓库**
+#    的 tier 目录并对着它的 bundle 报 OK。preflight 的 tier2 检查一直在比对它。
+# 2) **年龄**：mtime 距今 < max_age。**这一条是 mtime，`touch -t 203001010000` 一行就能
+#    把过期 bundle 变"新鲜"** —— 这一点没有被修掉，也不假装被修掉：M1 里这份文件与
+#    会话在同一块盘上，"不可伪造的时间戳"根本无从谈起（文件系统时间就是唯一来源）。
+#    这里能加固的地方都加固了：未来时间戳判 FAIL（fa_backup_age 极性），以及下面第 3 条。
+# 3) **可恢复**：最新那份 bundle 真的能 clone + fsck 出一棵非空的树。只判 mtime 的话，
+#    一个被截断、写坏、或空壳的 bundle 照样"新鲜"到早上。audit 里此前**没有任何演练**
+#    （bundle 停在 prepare 时刻，拿当天的 HEAD 去比会假红），所以这里不带 HEAD 比对 ——
+#    判据是"这份文件还能恢复"，而不是"它是你要的那一份"（后者在 preflight 的 drill）。
 tier2=$(fa_tier2_dir)
-age=$(fa_backup_age "$tier2" 2>/dev/null)
-if [ -n "$age" ] && [ "$age" -lt "$max_age" ]; then
-  pass bundle-fresh "age=${age}s < ${max_age}s"
+if ! fa_tier_marker_ok "$tier2" "$root"; then
+  fail bundle-fresh "$tier2 is not this repo's tier dir (missing or foreign .repo-root) — a bundle found there belongs to another repo"
 else
-  fail bundle-fresh "no bundle newer than ${max_age}s in $tier2 (newest age=${age:-none})"
+  age=$(fa_backup_age "$tier2" 2>/dev/null)
+  if [ -n "$age" ] && [ "$age" -ge 0 ] && [ "$age" -lt "$max_age" ]; then
+    newest=$(fa_backup_latest "$tier2" 2>/dev/null)
+    if [ -n "$newest" ] && probed=$(fa_backup_probe "$newest" "$tier2/probe" 2>&1) \
+       && [ -n "$probed" ]; then
+      pass bundle-fresh "age=${age}s < ${max_age}s; newest bundle restores (clone+fsck OK, HEAD=$probed): ${newest##*/}"
+    else
+      fail bundle-fresh "the newest bundle is recent but NOT restorable: ${newest:-none} (${probed:-probe failed})"
+    fi
+  else
+    fail bundle-fresh "no bundle newer than ${max_age}s in $tier2 (newest age=${age:-none})"
+  fi
 fi
 
 # --- secrets ---

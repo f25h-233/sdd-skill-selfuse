@@ -94,8 +94,10 @@ fi
 
 # --- tier2 ---
 # 只认 .repo-root 的**内容**，不认目录存在与否：同名仓库互相覆盖备份是静默的，
-# 而静默的错误备份比没有备份更危险。
-if [ -f "$tier2/.repo-root" ] && [ "$(cat "$tier2/.repo-root" 2>/dev/null)" = "$root" ]; then
+# 而静默的错误备份比没有备份更危险。判据与 audit 的 bundle-fresh、以及
+# fa_mirror_check 里的 tier 归属校验共用同一个实现（fa_tier_marker_ok）——
+# 三处对"这个 tier 目录是不是本仓库的"必须有同一个答案。
+if fa_tier_marker_ok "$tier2" "$root"; then
   pass tier2 "$tier2"
 else
   fail tier2 "missing or owned by another repo: $tier2"
@@ -106,7 +108,10 @@ bundle=$(fa_backup_latest "$tier2" 2>/dev/null)
 if [ -n "$bundle" ]; then
   pass bundle "$bundle"
   age=$(fa_backup_age "$tier2" 2>/dev/null)
-  if [ -n "$age" ] && [ "$age" -lt "$max_age" ]; then
+  # `-ge 0` 是防御性的第二道闸：fa_backup_age 现在对"未来 mtime"直接判 7（不返回负数），
+  # 但这里的判据本身是 `[ "$age" -lt "$max_age" ]` —— 它对负数恒真，所以哪怕只有一次
+  # 口径漂移，"来自未来的备份"也会被读成"新鲜"。两个闸门都带这道守卫。
+  if [ -n "$age" ] && [ "$age" -ge 0 ] && [ "$age" -lt "$max_age" ]; then
     pass bundle-fresh "age=${age}s < ${max_age}s"
   else
     fail bundle-fresh "age=${age:-unknown}s >= ${max_age}s"
@@ -192,14 +197,27 @@ else
   if [ "$t1_present" -eq 1 ] && [ "$tier1_here" -eq 1 ]; then to_check="$to_check backup-t1"; fi
   if [ "$t2_present" -eq 1 ]; then to_check="$to_check backup-t2"; fi
   lagging=""
+  notmirror=""
   for r in $to_check; do
     url=$(git remote get-url --push "$r" 2>/dev/null)
-    msha=""
-    [ -n "$url" ] && msha=$(git -C "$url" rev-parse --verify --quiet "$branch_ref" 2>/dev/null)
+    # 不只看"那个目录里的 sha 对不对"，还要看"那个目录是不是一个真镜像"：只比 sha 的
+    # 版本被 `git remote set-url backup-t2 <本仓库自身>` 一句话满足（实测：印
+    # `OK mirror-synced … (backup-t2=current)`、exit 0，而磁盘上没有镜像）。
+    # 判据与 audit 的 mirror-synced 共用 fa_mirror_check（F1/F8：两个工具同口径、同措辞）。
+    why=$(fa_mirror_check "$root" "$r" "$url"); why_rc=$?
+    if [ "$why_rc" -ne 0 ]; then
+      notmirror="$notmirror $r($why)"
+      continue
+    fi
+    msha=$(git -C "$url" rev-parse --verify --quiet "$branch_ref" 2>/dev/null)
     [ "$msha" = "$local_sha" ] || lagging="$lagging $r=${msha:-missing}"
   done
   if [ -z "$to_check" ]; then
     fail mirror-synced "no mirror in force to compare against${t1_note}"
+  elif [ -n "$notmirror" ]; then
+    # "指向的东西不是镜像"与"镜像是旧的"分开报：前者是配置被改（或指向了别的东西），
+    # 后者是备份落后。合成一句话会让人去查盘，而该查的是配置。
+    fail mirror-synced "remote(s) do not point at a usable mirror:$notmirror${t1_note}"
   elif [ -z "$lagging" ]; then
     pass mirror-synced "${to_check# } $branch_ref=$local_sha${t1_note}"
   else
