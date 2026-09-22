@@ -19,10 +19,10 @@ sandbox=$(fa_tmp)
 export SDD_FULLAUTO_TIER1="$sandbox/t1"
 export SDD_FULLAUTO_TIER2="$sandbox/t2"
 mkdir -p "$SDD_FULLAUTO_TIER1"
-# 空钩子目录：用它跑 `git -c core.hooksPath=...` 提交，就可以造出"没被镜像"的提交。
-# 为什么不用 SDD_FULLAUTO_SKIP_MIRROR 来造：那个变量是给 **audit** 用的测试口子，
-# 而把提交镜像出去的是 post-commit，它在提交那一刻跑、且不读这个变量（实测：
-# 变量只出现在 audit 那一行，提交早已完成）。见下方 audit 对口子的断言。
+# 空钩子目录：用它跑 `git -c core.hooksPath=...` 提交，就可以**真实地**造出"没被镜像"
+# 的提交。这是唯一造得出来的方式 —— 把提交镜像出去的是 post-commit，它在提交那一刻
+# 跑；audit 侧不存在任何能关掉 mirror-synced 的开关（F-4 的裁决把口子删了），所以
+# "落后"这个状态只能由磁盘上真实的提交造出来。
 nohooks="$sandbox/nohooks"
 mkdir -p "$nohooks"
 
@@ -133,20 +133,24 @@ audit "$repoA" "$baseA" --tasks 4
 assert_contains "$out" "OK mirror-synced"
 assert_not_contains "$out" "FAIL mirror-synced"
 
-t_begin "audit: 口子 SDD_FULLAUTO_SKIP_MIRROR=1 把镜像检查降级为 SKIP，并喊出 TEST-ONLY"
+t_begin "audit: 落后就是 FAIL —— SDD_FULLAUTO_SKIP_MIRROR 已删除，任何取值都关不掉这条检查"
 unmirrored_commit "$repoA" x2.txt "unmirrored again"
 audit "$repoA" "$baseA" --tasks 5
-assert_contains "$out" "FAIL mirror-synced"        # 先钉住：不带口子时这一状态是 FAIL
-out=$( cd "$repoA" && SDD_FULLAUTO_SKIP_MIRROR=1 bash "$AUDIT" "$baseA" --tasks 5 2>/dev/null ); rc=$?
-assert_contains "$out" "SKIP mirror-synced"
-assert_contains "$out" "TEST-ONLY"
-assert_not_contains "$out" "FAIL mirror-synced"
+assert_contains "$out" "FAIL mirror-synced"        # 先钉住：这一状态本身就是 FAIL
+assert_not_contains "$out" "SKIP"
 assert_not_contains "$out" "OK mirror-synced"
-
-t_begin "audit: 口子只认字面量 1 —— 其他写法照常做真检查（防它变成静音开关）"
-out=$( cd "$repoA" && SDD_FULLAUTO_SKIP_MIRROR=yes bash "$AUDIT" "$baseA" --tasks 5 2>/dev/null )
+assert_exit 10 "$rc"
+# 旧版本这里会印出 `SKIP mirror-synced … TEST-ONLY` 并让整条检查消失。现在这个变量
+# 连读都不读：它出现在环境里与不出现，输出逐字节相同（曾经能藏起来的正是"hooks 从未
+# 运行 → 没有日志 → mirror-log 通过"这一形态）。
+out=$( cd "$repoA" && SDD_FULLAUTO_SKIP_MIRROR=1 bash "$AUDIT" "$baseA" --tasks 5 2>/dev/null ); rc=$?
 assert_contains "$out" "FAIL mirror-synced"
-assert_not_contains "$out" "SKIP mirror-synced"
+assert_not_contains "$out" "SKIP"
+assert_exit 10 "$rc"
+out=$( cd "$repoA" && SDD_FULLAUTO_SKIP_MIRROR=yes bash "$AUDIT" "$baseA" --tasks 5 2>/dev/null ); rc=$?
+assert_contains "$out" "FAIL mirror-synced"
+assert_not_contains "$out" "SKIP"
+assert_exit 10 "$rc"
 
 t_begin "audit: 夜里真发生过镜像失败 → FAIL mirror-log，并把成因带进输出（exit 10）"
 ( cd "$repoA" && git remote set-url backup-t2 "$(fa_tmp)/gone.git" ) >/dev/null 2>&1
@@ -217,23 +221,23 @@ assert_contains "$out" "OK no-removed-tests"
 assert_not_contains "$out" "FAIL "
 assert_exit 0 "$rc"
 
-t_begin "audit: 同一个落后状态，开与不开口子只差 SKIP —— 而且口子不会伪造一个 OK"
+t_begin "audit: 同一个落后状态，环境变量怎么设都是 FAIL、exit 10 —— 没有沉默的旁路"
 unmirrored_commit "$repoB" z.txt "unmirrored"
 audit "$repoB" "$baseB" --tasks 4
 assert_contains "$out" "FAIL mirror-synced"
 assert_exit 10 "$rc"
 out=$( cd "$repoB" && SDD_FULLAUTO_SKIP_MIRROR=1 bash "$AUDIT" "$baseB" --tasks 4 2>/dev/null ); rc=$?
-assert_contains "$out" "SKIP mirror-synced"
-assert_not_contains "$out" "FAIL mirror-synced"
+assert_contains "$out" "FAIL mirror-synced"
+assert_not_contains "$out" "SKIP"
 assert_not_contains "$out" "OK mirror-synced"
-assert_exit 0 "$rc"
+assert_exit 10 "$rc"
 
-t_begin "audit: 口子关不掉 mirror-log —— 真发生过的镜像失败照旧判 FAIL"
+t_begin "audit: 真发生过的镜像失败照旧判 FAIL —— 环境变量关不掉 mirror-log"
 ( cd "$repoB" && git remote set-url backup-t2 "$(fa_tmp)/gone.git" ) >/dev/null 2>&1
 ( cd "$repoB" && printf 'q\n' > q.txt && git add -A && git commit -qm "mirror push will fail" ) >/dev/null 2>&1
 out=$( cd "$repoB" && SDD_FULLAUTO_SKIP_MIRROR=1 bash "$AUDIT" "$baseB" --tasks 4 2>/dev/null ); rc=$?
 assert_contains "$out" "FAIL mirror-log"
-assert_not_contains "$out" "FAIL mirror-synced"
+assert_contains "$out" "mirror push FAILED"
 assert_exit 10 "$rc"
 
 # ===========================================================================
@@ -253,5 +257,135 @@ audit "$repoC" "$baseC" --tasks 1
 assert_contains "$out" "FAIL secrets"
 assert_contains "$out" "creds_leak.txt"
 assert_exit 10 "$rc"
+
+# ===========================================================================
+# 夹具 D：合并提交里被丢掉的断言（F-2）
+# 逐提交扫描必须看得见"解决合并冲突时删掉一行断言"。这不是理论形态：
+# SPEC.md:16 要求 --fullauto 不改变 pipeline/**wave**/**worktree** 的语义，而
+# worktree 模式就是把任务分支合并回来。换判据**之前**（端点 diff）本来是看得见的，
+# 所以这是回归，不是一条已知边界。
+# ===========================================================================
+repoD=$(make_tmp_repo)
+default_D=$(git -C "$repoD" symbolic-ref --short HEAD 2>/dev/null)
+( cd "$repoD" && printf 'def test_m():\n    assert 5 == 5\n' > t.py && git add -A \
+    && git commit -qm "add the assertion" ) >/dev/null 2>&1
+baseD=$(git -C "$repoD" rev-parse HEAD)
+( cd "$repoD" && git checkout -qb side \
+    && printf 'def test_m():\n    assert 5 == 5\n    assert 6 == 6\n' > t.py && git add -A \
+    && git commit -qm "side adds an assert" ) >/dev/null 2>&1
+( cd "$repoD" && git checkout -q "$default_D" \
+    && printf 'def test_m():\n    assert 5 == 5\n    setup()\n' > t.py && git add -A \
+    && git commit -qm "main adds a setup line" ) >/dev/null 2>&1
+( cd "$repoD" && git merge --no-ff -m "merge side" side ) >/dev/null 2>&1
+# 解决冲突时把 assert 5 == 5 丢掉 —— 这就是"合并解决时静默删断言"的现场
+( cd "$repoD" && printf 'def test_m():\n    setup()\n' > t.py && git add t.py \
+    && git commit -qm "merge side; the resolution drops the assertion" ) >/dev/null 2>&1
+
+if git -C "$repoD" rev-parse --verify --quiet "HEAD^2" >/dev/null 2>&1; then
+  t_begin "audit: 合并解决时丢掉的断言被检出（--diff-merges=first-parent，F-2）"
+  # 非空洞的前置：区间里的**非合并**提交自己一条 '-' 行都没有 —— 那行删除只活在
+  # 合并提交里。所以下面那条 FAIL 只可能来自合并视图，同时也钉住了"不加
+  # --diff-merges=first-parent 就完全看不见它"（旧判据在这一行上是 0）。
+  plain_removed=$(git -C "$repoD" log --patch --unified=0 --format= "$baseD..HEAD" 2>/dev/null \
+    | grep -cE '^-[^-]' || true)
+  assert_eq "$plain_removed" "0"
+  audit "$repoD" "$baseD"
+  assert_contains "$out" "FAIL no-removed-tests"
+  assert_contains "$out" "assert 5 == 5"
+  assert_exit 10 "$rc"
+else
+  t_begin "audit: 合并解决时丢掉的断言被检出（F-2）"
+  t_fail "夹具没造出来：HEAD 不是合并提交（default=$default_D）"
+fi
+
+# ===========================================================================
+# 夹具 E：读不懂工作区（F-3）
+# 截断的 .git/index 是 `git add`/`commit` 被打断后的现场。`git status` 退出 128、
+# stdout 为空 —— 只看输出就会把"读不懂"印成 `OK worktree clean`，而这条检查的全部
+# 工作就是"会话有没有收拾干净"。
+# ===========================================================================
+repoE=$(make_tmp_repo)
+baseE=$(git -C "$repoE" rev-parse HEAD)
+( cd "$repoE" && printf 'leftover\n' > leftover.txt ) >/dev/null 2>&1
+printf 'x' > "$repoE/.git/index"     # 截断（不是删除）：中断留下的真实形态
+t_begin "audit: 工作区读不出来（.git/index 截断）→ FAIL worktree，绝不印 clean"
+audit "$repoE" "$baseE"
+# 断言必须长到**只可能来自 worktree 这一行**：这个夹具里 fsck 也会报同一个索引损坏，
+# 所以单看 "index file smaller than expected" 或 exit 10 都会在失败关闭时照样通过。
+assert_contains "$out" "FAIL worktree git status failed (rc="   # 判据是退出码，不是输出
+assert_not_contains "$out" "OK worktree"                        # 旧版本在这里正好印 clean
+assert_contains "$out" "the tree cannot be judged: fatal:"      # 成因原样带出来给人读
+assert_exit 10 "$rc"
+
+# ===========================================================================
+# 夹具 G：一个 tier 路径都没读到（F-1 的后半）—— 不能报平安
+# 取不到的形态有两种：fa_tiers 失败（rc≠0），或它返回 0 却一行都不输出。第二种造不
+# 出来吗？造得出来 —— 但只能靠变异：common.sh 的 fa_tiers 契约是"恒 0、至少一行"，
+# 它自己不会失败。所以这里用一份**变异副本**（scripts/ 整份拷进 sandbox，再往副本的
+# common.sh 追一条覆盖定义），理由与 §三 的变异矩阵相同：钉不住就用变异钉，判据本身
+# 仍然是"磁盘上真有一份记着备份失败的日志，而这一跑必须 FAIL"。
+# ===========================================================================
+repoG=$(make_tmp_repo)
+baseG=$(git -C "$repoG" rev-parse HEAD)
+( cd "$repoG" && bash "$PREPARE" ) >/dev/null 2>&1
+( cd "$repoG" && git remote set-url backup-t2 "$sandbox/gone-g.git" ) >/dev/null 2>&1
+( cd "$repoG" && printf 'g\n' > g.txt && git add -A \
+    && git commit -qm "mirror push will fail" ) >/dev/null 2>&1
+mlogG="$SDD_FULLAUTO_TIER2/$(basename "$repoG")/mirror-errors.log"
+
+mutscripts="$sandbox/scripts-notiers"
+cp -r "$here/../scripts" "$mutscripts" >/dev/null 2>&1
+printf '\n# 变异：契约被破坏 —— 成功返回，但一个 tier 行都不给\nfa_tiers() { return 0; }\n' \
+  >> "$mutscripts/sdd-fullauto-lib/common.sh"
+
+t_begin "audit: 一个 tier 路径都没读到（tier 列表为空）→ FAIL mirror-log，绝不报平安"
+# 带外核实：日志确实落在 tier 路径上、且记着失败。少了这两条，"FAIL" 可能来自别处。
+assert_file "$mlogG"
+assert_contains "$(cat "$mlogG" 2>/dev/null)" "mirror push FAILED"
+out=$( cd "$repoG" && bash "$mutscripts/sdd-fullauto-audit" "$baseG" --tasks 1 2>/dev/null ); rc=$?
+assert_contains "$out" "FAIL mirror-log"
+assert_contains "$out" "came back empty"       # 只可能来自 ml_blind 这条判据
+assert_not_contains "$out" "OK mirror-log"     # 关掉这条判据时，这里正好印 OK
+assert_exit 10 "$rc"
+
+# ===========================================================================
+# 夹具 F：tier 路径里含空格（F-1）
+# fa_tiers 的每一行是 `<tier 基目录>/<仓库目录名>`，而仓库目录名是**用户控制的**：
+# `my repo`、`D:\My Backups` 在 Windows 上是常态。按词分割会把这一行劈成两条不存在
+# 的路径，于是真实的镜像失败被读成 "no mirror failure recorded" —— 判 OK、exit 0。
+# 放在最后：它要临时改 SDD_FULLAUTO_TIER1/2，跑完再还回去。
+# ===========================================================================
+spaced=$(fa_tmp)
+mkdir -p "$spaced/t 1" "$spaced/t 2"
+rawF=$(make_tmp_repo)
+repoF="$(dirname "$rawF")/my repo"
+if mv "$rawF" "$repoF" 2>/dev/null; then
+  t_begin "audit: tier 路径含空格时 mirror-log 仍读到真实日志（F-1：不按词分割）"
+  save_t1=$SDD_FULLAUTO_TIER1
+  save_t2=$SDD_FULLAUTO_TIER2
+  export SDD_FULLAUTO_TIER1="$spaced/t 1"
+  export SDD_FULLAUTO_TIER2="$spaced/t 2"
+  baseF=$(git -C "$repoF" rev-parse HEAD)
+  ( cd "$repoF" && bash "$PREPARE" ) >/dev/null 2>&1
+  # 真 post-commit、真失败：把 backup-t2 指到一个不存在的镜像，下一次提交的钩子
+  # 就会把成因写进 `<tier>/my repo/mirror-errors.log`。
+  ( cd "$repoF" && git remote set-url backup-t2 "$spaced/gone.git" ) >/dev/null 2>&1
+  ( cd "$repoF" && printf 'y\n' > y.txt && git add -A \
+      && git commit -qm "mirror push will fail" ) >/dev/null 2>&1
+  mlogF="$SDD_FULLAUTO_TIER2/my repo/mirror-errors.log"
+  # 带外核实：日志确实落在**带空格的那条路径**上。少了这一条，"FAIL mirror-log"
+  # 可能来自别的地方（比如 .git/ 兜底那份），证明不了这里修的是什么。
+  assert_file "$mlogF"
+  assert_contains "$(cat "$mlogF" 2>/dev/null)" "mirror push FAILED"
+  audit "$repoF" "$baseF" --tasks 1
+  assert_contains "$out" "FAIL mirror-log"
+  assert_contains "$out" "mirror push FAILED"
+  assert_exit 10 "$rc"
+  export SDD_FULLAUTO_TIER1="$save_t1"
+  export SDD_FULLAUTO_TIER2="$save_t2"
+else
+  t_begin "audit: tier 路径含空格时 mirror-log 仍读到真实日志（F-1）"
+  t_fail "夹具没造出来：无法把仓库移到带空格的目录"
+fi
 
 t_summary
