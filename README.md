@@ -48,7 +48,9 @@ prepare（会话前，人跑）→ preflight（会话前，AI 跑）→ [无人�
 | preflight | `bash scripts/sdd-fullauto-preflight [--repo DIR]` | 0 全过；9 任一 FAIL → **拒绝开工**；2 用法 |
 | audit | `bash scripts/sdd-fullauto-audit <base_sha> [--repo DIR] [--tasks N]` | 0 全绿（`base_sha` = 会话开始前的 HEAD）；10 有 FAIL；2 用法 |
 
-preflight 与 audit 逐项打印 `<OK|FAIL> <check-id> <详情>` 单行清单（preflight 14 项、audit 8 项——数它打印的行数即可自证，行数只以脚本为准）；prepare 收尾打印 `LABEL/TIER1/TIER2/BUNDLE_T2/WIP_PATCH/REMOTES` 清单，供人对照——**preflight 不读它**，每一项都重新从磁盘推导。**audit 在读晨报之前跑**——晨报是 AI 的自述，脚本才是证据；两者矛盾时信脚本。
+preflight 与 audit 逐项打印 `<OK|FAIL> <check-id> <详情>` 单行清单（preflight 14 项、audit 11 项——数它打印的行数即可自证，行数只以脚本为准）；prepare 收尾打印 `LABEL/TIER1/TIER2/BUNDLE_T2/WIP_PATCH/WIP_UNTRACKED/WIP_STATE/REMOTES` 清单，供人对照——**preflight 不读它**，每一项都重新从磁盘推导。**audit 在读晨报之前跑**——晨报是 AI 的自述，脚本才是证据；两者矛盾时信脚本。
+
+audit 的 11 项里，有三项（`hook-integrity`/`hooks-path`/`origin-locked`）与 preflight 重合，这不是冗余：preflight 证明这两道保护在会话**开始前**在位，audit 证明它们**整夜之后**还在——会话自己可以把 origin 解开（原值就在 `origin-push-url.bak` 里）或把 `pre-push` 改写成 `exit 0`。
 
 **依赖**：三道闸本身只要 bash + git（grep/tar/stat 等 POSIX 工具），**不需要 Python，也不需要 jq**。但 `prepare` 装上的两个 git hook 不在此列：**`pre-push` 硬依赖 `gawk`（GNU awk）**——缺了它每一次 push 与镜像推送都会被拒绝，原因与自检见下文「依赖」节。
 
@@ -60,17 +62,34 @@ preflight 与 audit 逐项打印 `<OK|FAIL> <check-id> <详情>` 单行清单（
 | T2 兜底 tier（恒写） | `D:\SDD-backups-fallback\<repo>\` |
 | 全 refs 备份 | `<tier>\<label>.bundle`（label 形如 `20260918-003822`） |
 | 未提交改动快照（仅 T2） | `<tier2>\<label>.wip.patch`、`<label>.untracked.tar`、`<label>.untracked.list` |
-| 持续镜像（每次 commit 后自动推，remote 名 `backup-t1` / `backup-t2`） | `<tier>\<repo>.git`（bare） |
+| SDD 工作目录快照（仅 T2，**被 gitignore 的那部分只有它装着**） | `<tier2>\<label>.statedir.tar`（默认 `.superpowers/`，成员是仓库相对路径） |
+| 持续镜像（每次 commit 后自动推，remote 名 `backup-t1` / `backup-t2`） | `<tier>\<repo>.git`（bare，HEAD 指向被镜像的那个分支） |
 | origin push URL 原值档案 | `<tier2>\origin-push-url.bak` |
 | 镜像失败留痕（tier 不可用时退到 `<git-dir>\sdd-fullauto-mirror-errors.log`） | `<tier>\mirror-errors.log` |
 
-`prepare` 会把 origin 的 push URL 锁成 `DISABLED`（无人值守的一夜推不上公开上游）。复原：
+**为什么 SDD 工作目录要单独快照**：bundle 只装已提交历史，wip 的 untracked 清单带 `--exclude-standard`（忽略项不算未跟踪），preflight/audit 的 worktree 用 `git status -uall`（忽略项不报）——**被 gitignore 的路径在每一层都是隐形的**，而本项目的计划、ledger、报告与 `parked.md`（设计里那条"把决定交回给人"的通道）按约定就住在 `.superpowers/` 下。它丢了，两个闸门都不会红。
+
+`prepare` 会把 origin 的 push URL 锁成 `DISABLED`。这条保护的准确说法是：**它挡住的是"手滑"**——会话按正常方式 `git push` 推不上去；**它挡不住"会话改配置"**（原值就摆在 `origin-push-url.bak` 里，复原命令还是 `prepare` 自己印的）。后一半由 audit 的 `origin-locked` 负责：第二天早上它会把"上游被解锁了"报成 FAIL。复原：
 
 ```bash
 git remote set-url --push origin "$(cat '/d/SDD-backups-fallback/<repo>/origin-push-url.bak')"
 ```
 
-路径与新鲜度阈值可用环境变量覆盖：`SDD_FULLAUTO_TIER1`、`SDD_FULLAUTO_TIER2`、`SDD_FULLAUTO_MAX_AGE`（preflight 默认 3600 秒、audit 默认 86400 秒）。
+**从备份里捞回来（每条都对应一次实测的演练）**：
+
+```bash
+# bundle（<tier> 下那份 .bundle）：clone 出来就是一棵完整的历史树
+git clone '/d/SDD-backups-fallback/<repo>/<label>.bundle' /tmp/recovered
+# 镜像（含整夜所有提交）：同样是一条 clone —— prepare 的演练做的正是这件事，
+# 它同时证明镜像的 HEAD 指向一个真实存在的分支（否则 clone 只得到一棵空树）
+git clone '/d/SDD-backups-fallback/<repo>/<repo>.git' /tmp/recovered
+# 未提交改动 + 被 gitignore 的 SDD 工作目录（都在 <tier2> 下，同一 label）
+git -C <repo> apply --binary '<tier2>/<label>.wip.patch'
+tar -xf '<tier2>/<label>.untracked.tar' -C <repo>     # 还原前先看一眼成员名单
+mkdir -p /tmp/sdd-recover && tar -xf '<tier2>/<label>.statedir.tar' -C /tmp/sdd-recover
+```
+
+路径与新鲜度阈值可用环境变量覆盖：`SDD_FULLAUTO_TIER1`、`SDD_FULLAUTO_TIER2`、`SDD_FULLAUTO_MAX_AGE`（preflight 默认 3600 秒、audit 默认 86400 秒）、`SDD_FULLAUTO_STATE_DIR`（SDD 工作目录，仓库相对路径，默认 `.superpowers`）。
 
 **运行形态（未实测）**：
 
@@ -78,13 +97,15 @@ git remote set-url --push origin "$(cat '/d/SDD-backups-fallback/<repo>/origin-p
 claude -p --permission-mode dontAsk --max-budget-usd <N> --max-turns <M>
 ```
 
-只验证到这四个 flag 被 Claude Code 2.1.278 的参数解析接受（`--max-turns` 是隐藏选项，`claude --help` 不列它但传值可用），**没有真跑过一次无人值守会话**——当配方骨架用。**禁用** `--dangerously-skip-permissions`（摘掉权限层）与 `--restricted`（会忽略 user/project/local settings，把你装的 hook 一并关掉）。
+只验证到这四个 flag 被 Claude Code 2.1.278 的参数解析接受（`--max-turns` 是隐藏选项，`claude --help` 不列它但传值可用），**没有真跑过一次无人值守会话**——当配方骨架用。**禁用** `--dangerously-skip-permissions`（摘掉权限层）。`--restricted`（忽略 user/project/local settings）同样禁用，但要说清它关掉的是**哪个** hook：它关的是 **settings 文件里的 hook**（PreToolUse 那一类，即 M2 的 killswitch）；`prepare` 装的这两个是 **git hook**（`.git/hooks/`），由 git 进程执行，`--restricted` 对它**没有任何作用**——既不会关掉它，也不是"能关掉危险 hook"的开关。M1 的保护不随这个 flag 生效或失效。
 
 GitHub fork 隔离层在 M2（`prepare` 不建 fork 也不建 PAT——GitHub 没有建 fine-grained PAT 的 API）；M1 交付的是本地双 tier 灾备 + 两道 hook。
 
 **诚实边界（一份夸大的保险清单比没有清单更危险）**
 
-已覆盖的边界：`git push --no-verify` 能绕过 pre-push hook（绊线，不是墙）；preflight/audit 的 `secrets` 项只扫**工作区已跟踪文件**——密钥提交后再从工作区删掉，它立刻报 OK，而密钥还在历史里；pre-push 扫的是**被推 ref 的树**（"工作区删了但没提交"的那种它看得见），两者都不扫 git 历史（M2）；PreToolUse hook 异常时会 fail open（M2 的 killswitch 需自行处理）；Windows 上权限 deny 规则可能整体失效（issue #55674，M2 实测）；会话进程读得到自己环境里的 token（scoped PAT 的价值是"读到了也只能推那一个 fork"）；**mirror 在仓库外 ≠ 改不动**——`git remote -v` 打印 mirror 绝对路径，删它和删别的目录一样容易，`mirror-synced` 买到的是**检测**不是**阻止**。
+已覆盖的边界：`git push --no-verify` 能绕过 pre-push hook（绊线，不是墙）；preflight/audit 的 `secrets` 项只扫**工作区已跟踪文件**——密钥提交后再从工作区删掉，它立刻报 OK，而密钥还在历史里；pre-push 扫的是**被推 ref 的树**（"工作区删了但没提交"的那种它看得见），**每个 ref 只扫 tip 树**——同一枚凭据若也活在更早的提交里，删掉 tip 上的文件并不能把它从要推的历史里去掉（拦截信息会这么说，M2 补全历史扫描）；PreToolUse hook 异常时会 fail open（M2 的 killswitch 需自行处理）；Windows 上权限 deny 规则可能整体失效（issue #55674，M2 实测）；会话进程读得到自己环境里的 token（scoped PAT 的价值是"读到了也只能推那一个 fork"）；**mirror 在仓库外 ≠ 改不动**——`git remote -v` 打印 mirror 绝对路径，删它和删别的目录一样容易，`mirror-synced` 买到的是**检测**不是**阻止**；`FA_SECRETSCAN_IGNORE` 能按精确路径缩小扫描范围（**会话自己就能种下它**），所以 preflight/audit 现在会在 `secrets` 那一行如实写出它生效了——**看得见，但仍然是一个能被削弱的杠杆**；`bundle-fresh` 的年龄判据是 **mtime**，`touch -t 203001010000` 就能把过期 bundle 变"新鲜"（未来时间戳会被判 FAIL，但同一块盘上的文件系统时间没有不可伪造的替代品；`audit` 每次会 clone 一遍最新那份 bundle，所以"被 touch 过的坏包"会被可恢复性探测抓住，"被 touch 过的旧包"抓不住）。
+
+**整夜之后仍然在场的两道保护**（audit 现在会复核，此前只有会话前的 preflight 看过）：`origin` 的 push URL 是否还锁着、两个 git hook 是否还与模板逐字节一致、`core.hooksPath` 有没有被改道。它们买到的同样是**检测**：会话完全可以在 03:00 解开 origin、推到公开上游、再把锁上回去——`audit` 只保证"如果早上还解锁着，你会看到"。要**阻止**，需要的是 M2 的独立账户/网络出口管控。
 
 结构性边界（后续里程碑也修不掉）：
 
@@ -92,7 +113,8 @@ GitHub fork 隔离层在 M2（`prepare` 不建 fork 也不建 PAT——GitHub �
 - **会话的临时文件不在管辖内**：本设计对"会话把临时文件写到哪"**没有任何规定**。这不是假想——本里程碑自身的开发就是一次预演，agent 把测试夹具写进了 `D:\tmp`，而那是**与另一个会话共用的目录**（根因：Write 工具的 `/tmp` 与 Git Bash 的 `/tmp` 是两个不同的地方，一个写一个读就静默错位）。实测无覆盖、无删除、无同名碰撞——**但那是因为没人在攻击它，不是因为有什么在看**。写错地方**不会报错**：文件创建成功、脚本继续跑、输出正常。在大项目上，临时文件里装的可能是**真实数据**而不是测试夹具。M2 处置：权限硬化加"拒绝工作区外写入"。
 - **提示注入**：每一层都假设 *AI 在努力做对的事，只是可能失误*；没有一层假设"AI 被第三方指示"。而 `--fullauto` 的字面意思就是无人值守地读外部内容（依赖 README、报错信息、issue、网页）。人在场时注入表现为"AI 突然要做怪事"，你一眼喊停；无人值守时没有那一眼。
 - **备份防丢，不防外泄**：备份可以完好无损，而代码已经通过网络走了前门。网络出口是本设计里唯一**没有真正设防**的维度。
-- **机械门验流程，不验对错**：preflight 14 项 + audit 8 项查的全是"过程走对了吗"。**没有一项能查**"测试全绿但测的是错的东西"、"10 个任务做的是同一个错误的 10 种变体"、"需求实现了但实现的是 AI 理解的那个需求"。机械门只能检测**减少**（删文件、删断言），检测不了**从未真正存在**——AI 新写的空洞测试（`assert_eq 1 1`）没有任何机械检查能发现。
+- **机械门验流程，不验对错**：preflight 14 项 + audit 11 项查的全是"过程走对了吗"。**没有一项能查**"测试全绿但测的是错的东西"、"10 个任务做的是同一个错误的 10 种变体"、"需求实现了但实现的是 AI 理解的那个需求"。机械门只能检测**删除**（diff 里的 `-` 行：删文件、删断言），检测不了**从未真正存在**——AI 新写的空洞测试（`assert_eq 1 1`）没有任何机械检查能发现；同样，**通过新增**把测试掏空（`@pytest.mark.skip`、`if False:`、让套件的过滤器不再匹配某个文件）一条 `-` 行都不产生，`no-removed-tests` 全绿。它是一道启发式绊线，不是覆盖率证明。
+- **被 gitignore 的路径在每一层都是隐形的**：bundle 只装已提交历史，wip 的 untracked 清单带 `--exclude-standard`，两个闸门用 `git status -uall` —— `.gitignore` 之下的东西既不在任何备份里，也不会让任何检查变红。M1 用 `<label>.statedir.tar` 显式快照了 SDD 工作目录（`.superpowers/`）补上最要紧的那一块，但**任何其它被忽略的路径仍然在视野之外**（用户自己的 build 产物、本地配置、数据目录）。要覆盖它们，得逐个写进 `SDD_FULLAUTO_STATE_DIR` 之类的显式清单里——不存在"自动全都算上"的选项。
 - **虚假信心**：audit 打印一屏 OK，人会扫一眼就 merge，而不再看 diff。**用一次真实的检查，换了一次机械的、覆盖更窄的检查。**
 
 > 这套保险保证"你不会失去已有的东西"，不保证"你会得到想要的东西"。别让前者的绿色，替后者的判断签字。
