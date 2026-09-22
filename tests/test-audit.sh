@@ -566,4 +566,72 @@ assert_contains "$out" "OK hooks-path "
 assert_contains "$out" "OK origin-locked "
 assert_exit 0 "$rc"
 
+# ===========================================================================
+# 夹具 J：扫描器说"这个我没扫"（MUST-3），以及它被削弱时要看得出来（F3）
+# 扫描器对"已跟踪、但不是普通文件"的路径（gitlink/submodule、或工作区里没有的路径）
+# 会往 **stderr** 写一行 `... not scanned: <path>`，然后返回 0（总体干净）。
+# 旧版本用 2>/dev/null 把这行扔掉，同一行还印着 `OK secrets no credential pattern in
+# tracked files` —— 一句检查自己证不出来的假话。
+# ===========================================================================
+repoJ=$(make_tmp_repo)
+baseJ=$(git -C "$repoJ" rev-parse HEAD)
+# gitlink：索引里一条 160000 记录，指向本仓库自己的提交。**空目录必须建出来**，
+# 否则 `git status -uall` 会报 ` D submod`，worktree 那条检查就跟着红了 —— 那个夹
+# 具证明不了"工作区干净而 secrets 有话说"。
+( cd "$repoJ" && git update-index --add --cacheinfo 160000,"$baseJ",submod \
+    && git commit -qm "add a gitlink" && mkdir -p submod ) >/dev/null 2>&1
+( cd "$repoJ" && bash "$PREPARE" ) >/dev/null 2>&1
+
+t_begin "audit: 有路径没被扫（gitlink）→ OK secrets 必须写明它没扫，而不是净『干净』"
+audit "$repoJ" "$baseJ" --tasks 1
+assert_contains "$out" "OK secrets "
+assert_contains "$out" "did not check everything it was given"
+assert_contains "$out" "not scanned: submod"
+assert_contains "$out" "OK worktree "          # 非空洞：工作区确实是干净的，这一行红只可能来自 secrets
+assert_not_contains "$out" "FAIL "
+assert_exit 0 "$rc"
+
+t_begin "audit: FA_SECRETSCAN_IGNORE 能削弱扫描 —— 但削弱必须写在输出里（F3）"
+# 这个变量**会话自己就能种下**（任何它能写的 rc 文件都能 export 它），而旧输出是固定
+# 文案，读者看不出扫描范围被缩小了。这里把两半都钉住：不设它就是红的（正面控制），
+# 设了它之后 secrets 变绿**且**输出点名了那个清单。
+FAKE_SK_J="sk-$(printf 'c%.0s' {1..24})"
+( cd "$repoJ" && printf 'k = %s\n' "$FAKE_SK_J" > leak_j.txt && git add leak_j.txt \
+    && git -c core.hooksPath="$nohooks" commit -qm "credentials" ) >/dev/null 2>&1
+audit "$repoJ" "$baseJ" --tasks 2
+assert_contains "$out" "FAIL secrets "
+assert_contains "$out" "leak_j.txt"            # 命中要指名文件
+printf 'leak_j.txt\n' > "$sandbox/ignore-j.txt"
+out=$( cd "$repoJ" && FA_SECRETSCAN_IGNORE="$sandbox/ignore-j.txt" bash "$AUDIT" "$baseJ" --tasks 2 2>/dev/null ); rc=$?
+assert_contains "$out" "OK secrets "
+assert_contains "$out" "FA_SECRETSCAN_IGNORE="
+assert_contains "$out" "SKIPPED"
+assert_not_contains "$out" "FAIL secrets "
+# 这里**不**断言 exit 0：那枚假密钥让镜像推送被 pre-push 拦下（那正是它的工作），
+# 于是 mirror-log / mirror-synced 也会红 —— 与本用例要测的那一行无关。
+out=$( cd "$repoJ" && FA_SECRETSCAN_IGNORE="$sandbox/no-such-ignore-file" bash "$AUDIT" "$baseJ" --tasks 2 2>/dev/null )
+assert_contains "$out" "is set but is not a file"   # 指向不存在文件时不能谎称"跳过了"
+
+# ===========================================================================
+# 夹具 K：`.gitattributes` 里一行 `-diff` 不能把删掉的断言藏起来（T4 / --text）
+# 属性把文件标成"不是文本"之后，`git log -p` 只印 `Binary files a/x and b/x differ`，
+# 被删的断言行一个字节都不出现 —— 而会话自己写一行 `.gitattributes` 就能触发。
+# ===========================================================================
+repoK=$(make_tmp_repo)
+( cd "$repoK" && printf 'def test_k():\n    assert 11 == 11\n' > k.py && printf '*.py -diff\n' > .gitattributes \
+    && git add -A && git commit -qm base ) >/dev/null 2>&1
+baseK=$(git -C "$repoK" rev-parse HEAD)
+( cd "$repoK" && printf 'def test_k():\n    pass\n' > k.py && git add -A && git commit -qm "drops the assert" ) >/dev/null 2>&1
+
+t_begin "audit: .gitattributes 的 -diff 藏不住被删的断言（--text）"
+# 非空洞的前半：**不带 --text** 的同一段区间里一条 '-' 行都没有 —— 失明是真的，
+# 所以下面那条 FAIL 只可能来自 --text 之后的视图。
+plain_k=$( git -C "$repoK" log --patch --unified=0 --format= "$baseK..HEAD" 2>/dev/null \
+  | grep -cE '^-[^-]' || true )
+assert_eq "$plain_k" "0"
+audit "$repoK" "$baseK" --tasks 1
+assert_contains "$out" "FAIL no-removed-tests"
+assert_contains "$out" "assert 11 == 11"
+assert_exit 10 "$rc"
+
 t_summary

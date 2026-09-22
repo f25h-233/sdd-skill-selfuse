@@ -268,11 +268,33 @@ fi
 # --- secrets ---
 # 0 干净 / 8 命中 / 1 扫描没跑完。**1 也算 FAIL**：一个跑不完的扫描报"干净"正是
 # 这个项目存在的理由（失败关闭）。
-scan_out=$(fa_secret_scan_tracked 2>/dev/null); scan_rc=$?
+#
+# **扫描器的 stderr 绝不能再吞掉（MUST-3）。** 它会在"某个已跟踪路径不是普通文件
+# （submodule/gitlink，或工作区里不存在）"时往 stderr 写一行 `... not scanned: <path>`；
+# 旧版本用 2>/dev/null 把它扔掉，同一行还印着 `OK secrets ...` —— 一句检查自己证不出来
+# 的假话。扫描器说"这个我没扫"，这行输出就必须说"这个我没扫"。（audit 早上的那一份是
+# 同一段逻辑，两处措辞一致。）
+scan_errf=$(mktemp 2>/dev/null) || scan_errf=""
+if [ -n "$scan_errf" ]; then
+  scan_out=$(fa_secret_scan_tracked 2>"$scan_errf"); scan_rc=$?
+  scan_err=$(cat "$scan_errf" 2>/dev/null)
+  rm -f "$scan_errf" 2>/dev/null
+else
+  # 拿不到临时文件时**不**把 stderr 丢进 /dev/null：让它原样到人眼前，宁可吵。
+  scan_out=$(fa_secret_scan_tracked); scan_rc=$?
+  scan_err=""
+fi
+ignore_note=$(fa_secret_ignore_note)
 case "$scan_rc" in
-  0) pass secrets "no credential pattern in tracked files" ;;
+  0)
+    if [ -n "$scan_err" ]; then
+      pass secrets "no credential pattern in tracked files, BUT the scanner did not check everything it was given: ${scan_err%%$'\n'*}${ignore_note}"
+    else
+      pass secrets "no credential pattern in tracked files${ignore_note}"
+    fi
+    ;;
   8) fail secrets "possible credential in a tracked file: ${scan_out%%$'\n'*}" ;;
-  *) fail secrets "the secret scan did not complete (rc=$scan_rc); refusing to call it clean" ;;
+  *) fail secrets "the secret scan did not complete (rc=$scan_rc); refusing to call it clean${ignore_note}" ;;
 esac
 
 # --- origin-locked ---

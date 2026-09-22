@@ -252,7 +252,11 @@ for sha in ${pushed//|/ }; do
     8)
       printf '[sdd-fullauto] pre-push BLOCKED: possible credential in the commits being pushed\n' >&2
       printf '%s\n' "$out" >&2
-      printf '[sdd-fullauto] remove it from the commit, or allow-list the path via FA_SECRETSCAN_IGNORE\n' >&2
+      # 措辞不能只说"把它从提交里删掉"：本扫描只覆盖**每个 ref 的 tip 树**（见文件头
+      # 的 SCOPE）。若同一枚凭据也存在于更早的提交里，照做（删掉 tip 上的文件再推）会
+      # 把一个用户以为已经清除的凭据**顺路推上去** —— 那比不给建议更糟。
+      printf '[sdd-fullauto] NOTE: this scan covers each ref'"'"'s TIP tree only. If the credential is also in an older commit of the pushed history, deleting it from the tip does NOT remove it — you must rewrite that history and ROTATE the credential.\n' >&2
+      printf '[sdd-fullauto] to unblock a false positive, allow-list the path via FA_SECRETSCAN_IGNORE (that narrows the scan; it is reported in preflight/audit output)\n' >&2
       exit 1
       ;;
     *)

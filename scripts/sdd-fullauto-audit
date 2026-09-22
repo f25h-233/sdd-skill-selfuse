@@ -427,14 +427,39 @@ fi
 # --- secrets ---
 # 0 干净 / 8 命中 / 1 扫描没跑完。**1 也算 FAIL**：一个跑不完的扫描报"干净"正是这个
 # 项目存在的理由（失败关闭）。这里的输出直接来自扫描器，不经过任何汇总。
-scan_out=$(fa_secret_scan_tracked 2>/dev/null); scan_rc=$?
+#
+# **扫描器的 stderr 绝不能再吞掉（MUST-3）。** 它会在"某个已跟踪路径不是普通文件
+# （submodule/gitlink，或工作区里不存在）"时往 stderr 写一行 `... not scanned: <path>`；
+# 旧版本用 2>/dev/null 把它扔掉，同一行还印着 `OK secrets no credential pattern in
+# tracked files` —— 一句检查自己证不出来的假话（与本项目已经修过的 core.hooksPath
+# 那一句同一族）。扫描器说"这个我没扫"，这行输出就必须说"这个我没扫"。
+scan_errf=$(mktemp 2>/dev/null) || scan_errf=""
+if [ -n "$scan_errf" ]; then
+  scan_out=$(fa_secret_scan_tracked 2>"$scan_errf"); scan_rc=$?
+  scan_err=$(cat "$scan_errf" 2>/dev/null)
+  rm -f "$scan_errf" 2>/dev/null
+else
+  # 拿不到临时文件时**不**把 stderr 丢进 /dev/null：让它原样到人眼前，宁可吵。
+  scan_out=$(fa_secret_scan_tracked); scan_rc=$?
+  scan_err=""
+fi
+ignore_note=$(fa_secret_ignore_note)
 case "$scan_rc" in
-  0) pass secrets "no credential pattern in tracked files" ;;
+  0)
+    if [ -n "$scan_err" ]; then
+      pass secrets "no credential pattern in tracked files, BUT the scanner did not check everything it was given: ${scan_err%%$'\n'*}${ignore_note}"
+      printf '%s\n' "$scan_err"
+    else
+      pass secrets "no credential pattern in tracked files${ignore_note}"
+    fi
+    ;;
   8)
     fail secrets "possible credential in a tracked file: ${scan_out%%$'\n'*}"
     printf '%s\n' "$scan_out"
+    [ -n "$scan_err" ] && printf '%s\n' "$scan_err"
+    [ -n "$ignore_note" ] && printf '       %s\n' "$ignore_note"
     ;;
-  *) fail secrets "the secret scan did not complete (rc=$scan_rc); refusing to call it clean" ;;
+  *) fail secrets "the secret scan did not complete (rc=$scan_rc); refusing to call it clean${ignore_note}" ;;
 esac
 
 # --- commit-count ---
@@ -474,8 +499,17 @@ fi
 # 测试 `tests/test-audit.sh` 里那条合并夹具同时钉住两件事：带参数时 FAIL，不带参数时
 # 该区间一条 '-' 行都没有。
 #
+# **`--text` 是必须的：`.gitattributes` 里一行 `-diff` 就能让这条检查失明（T4）。**
+# 属性把文件标成"不是文本"之后，`git log -p` 只印一行 `Binary files a/x and b/x differ`，
+# 被删的断言行一个字节都不出现 —— 而 A5（掏空测试）是本 harness 存在的两个理由之一，
+# 这条检查是它唯一的机械防线。会话自己往 `.gitattributes` 写一行就能触发，成本为零。
+# 实测（本机 2.55）：`*.py -diff` 之后，不带 --text 时区间里一条 '-' 行都没有；
+# 带上之后 `-    assert 1 == 1` 原样出现。
+# 代价与已知边界：二进制文件的 diff 也会被当文本打出来（可能很大 / 可能撞上下面那条
+# 启发式正则，多报几行"REVIEW THESE"）—— 这是刻意选的那一侧：漏报一条被删的断言比
+# 多让人看一眼更贵。
 # git 自己读不出来时不能落进"没有删除"：那会把"读不到 patch"报成干净。
-patch_out=$(git -C "$root" log --patch --unified=0 --diff-merges=first-parent --format= "$base..HEAD" 2>/dev/null); patch_rc=$?
+patch_out=$(git -C "$root" log --patch --text --unified=0 --diff-merges=first-parent --format= "$base..HEAD" 2>/dev/null); patch_rc=$?
 if [ "$patch_rc" -ne 0 ]; then
   fail no-removed-tests "cannot read the range patch $base..HEAD (rc=$patch_rc) — refusing to call it clean"
 else

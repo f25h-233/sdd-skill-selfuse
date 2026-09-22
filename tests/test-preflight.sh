@@ -436,6 +436,34 @@ assert_contains "$out" "OK bundle "        # 文件还在、还新鲜
 assert_contains "$out" "OK bundle-fresh "
 # `git bundle verify` 对截断包返回 0（实测 N-1），drill 是唯一能发现它的检查。
 
+# ---- 夹具 3b：扫描器说"这个我没扫"（MUST-3）----
+# 扫描器对"已跟踪、但不是普通文件"的路径（gitlink/submodule、或工作区里没有的路径）
+# 会往 **stderr** 写一行 `... not scanned: <path>`，然后返回 0（总体干净）。旧版本用
+# 2>/dev/null 把这行扔掉，同一行还印着 `OK secrets ...` —— 一句检查自己证不出来的假话。
+# 夹具要把**空目录建出来**：否则 `git status -uall` 会报 ` D submod`，clean-tree 跟着红，
+# 这条用例就证明不了"其它全绿而 secrets 有话说"。
+repoS=$(make_tmp_repo)
+prep_repo "$repoS"
+shaS=$(git -C "$repoS" rev-parse HEAD)
+( cd "$repoS" && git update-index --add --cacheinfo 160000,"$shaS",submod \
+    && git commit -qm "add a gitlink" && mkdir -p submod ) >/dev/null 2>&1
+prep_repo "$repoS"          # drill 比的是当前 HEAD，提交之后必须重跑一次
+t_begin "preflight: 有路径没被扫（gitlink）-> OK secrets 必须写明，而不是净『干净』"
+run_pf "$repoS"
+assert_contains "$out" "OK secrets "
+assert_contains "$out" "not scanned: submod"
+assert_contains "$out" "OK clean-tree "        # 非空洞：工作区干净，这一行红只可能来自 secrets
+assert_not_contains "$out" "FAIL "
+assert_exit 0 "$rc"
+
+t_begin "preflight: FA_SECRETSCAN_IGNORE 生效时输出里必须写出来（F3：削弱要可见）"
+printf 'submod\n' > "$sandbox/ignore-pf.txt"
+out=$( cd "$repoS" && FA_SECRETSCAN_IGNORE="$sandbox/ignore-pf.txt" bash "$PF" 2>/dev/null ); rc=$?
+assert_contains "$out" "OK secrets "
+assert_contains "$out" "FA_SECRETSCAN_IGNORE="
+assert_contains "$out" "SKIPPED"
+assert_exit 0 "$rc"
+
 # ---- 夹具 4：库路径含 & ----
 # prepare 的渲染只做前缀剥离 + 拼接，绝不用替换串；preflight 若改用 sed 或
 # ${var//pat/repl}，`&` 会被解释成"整个匹配"（实测：路径变成 /x/has__SDD_LIB_DIR__dir），

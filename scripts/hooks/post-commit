@@ -32,6 +32,16 @@ fi
 
 # 失败日志落在对应 tier 目录下；tier 目录不可用时退回 .git/ —— 那里的记录一样持久，
 # 而且永远不会被提交或推送出去。两条都拿不到才放弃，并在警告里说明。
+#
+# **写之前必须确认那个 tier 目录确为本仓库准备过**（.repo-root 标记，fa_tier_ensure 写），
+# 而且**绝不 mkdir**。理由不是洁癖，是两次真实的泄漏：
+#   * 本 hook 用 SDD_FULLAUTO_TIER* 解析 tier，变量缺失时落**默认值**
+#     （/e/SDD-backups、/d/SDD-backups-fallback）—— 那是用户真实的备份目录；
+#   * 没有标记校验时，`mkdir -p "$d"` 会在用户磁盘上**造出**那个目录，于是"备份目录
+#     存在"这句话变得自证，下一次 prepare 也照样只看 [ -d ]。
+# 开发期间它就这样往真实目录里写过两次（夹具里的提交触发的）。
+# 标记不匹配 = 这里不是本仓库的 tier = 退回 <git-dir>/，并且**说出来**：这条日志的
+# 全部意义是让"镜像为什么断了"留下痕迹，把人引到一个不是本仓库的目录去查，比不写更糟。
 mirror_log() {
   local r=$1 d
   case "$r" in
@@ -39,9 +49,12 @@ mirror_log() {
     backup-t2) d=$(fa_tier2_dir 2>/dev/null) || d="" ;;
     *) d="" ;;
   esac
-  if [ -n "$d" ] && mkdir -p "$d" 2>/dev/null && [ -w "$d" ]; then
+  if [ -n "$d" ] && [ -w "$d" ] && fa_tier_marker_ok "$d"; then
     printf '%s/mirror-errors.log\n' "${d%/}"
     return 0
+  fi
+  if [ -n "$d" ] && [ -e "$d" ]; then
+    fa_warn "tier dir $d is not this repo's backup dir for $r (no matching .repo-root) — not writing there"
   fi
   d=$(git rev-parse --absolute-git-dir 2>/dev/null) || return 1
   [ -n "$d" ] || return 1

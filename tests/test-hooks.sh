@@ -39,6 +39,19 @@ export SDD_FULLAUTO_TIER1="$(fa_tmp)/tier1"
 export SDD_FULLAUTO_TIER2="$(fa_tmp)/tier2"
 mkdir -p "$SDD_FULLAUTO_TIER1" "$SDD_FULLAUTO_TIER2"
 
+# post-commit 只肯往"**本仓库准备过的** tier 目录"里写日志（.repo-root 标记匹配，
+# 见 mirror_log 的注释：开发期间它曾两次写进用户真实的备份目录）。夹具因此要走一遍
+# prepare 做过的事。这里 source 的是**工作区里的** common.sh —— 与上面钩子用的 HEAD
+# 快照不同，夹具要的是"现在这份实现"，而钩子要的是"被测的那一份"。
+# shellcheck source=scripts/sdd-fullauto-lib/common.sh
+. "$repo_src/scripts/sdd-fullauto-lib/common.sh"
+declare_tier() {
+  local repo=$1 base=$2 name
+  name=$(basename "$repo")
+  ( cd "$repo" && fa_tier_ensure "${base%/}/$name" ) >/dev/null 2>&1
+  printf '%s\n' "${base%/}/$name"
+}
+
 # 渲染模板并安装到目标仓库（$2 覆盖库目录，故障注入用）
 install_hooks() {
   local repo=$1 lib=${2:-$libdir} tpl out
@@ -65,6 +78,7 @@ mirror=$(fa_tmp)/mirror.git
 git init -q --bare "$mirror"
 ( cd "$repo" && git remote add backup-t2 "$mirror" ) >/dev/null 2>&1
 install_hooks "$repo"
+tier2_repo=$(declare_tier "$repo" "$SDD_FULLAUTO_TIER2")
 
 FAKE_SK="sk-$(printf 'a%.0s' {1..24})"
 
@@ -95,7 +109,7 @@ out=$( cd "$repo" && printf 'four\n' > four.txt && git add -A && git commit -qm 
 assert_exit 0 "$rc"
 assert_contains "$out" "NOT mirrored"
 assert_contains "$out" "mirror-errors.log"
-mlog="$SDD_FULLAUTO_TIER2/$(basename "$repo")/mirror-errors.log"
+mlog="$tier2_repo/mirror-errors.log"
 assert_file "$mlog"
 if [ -f "$mlog" ]; then
   ml=$(cat "$mlog")
@@ -103,6 +117,34 @@ if [ -f "$mlog" ]; then
   assert_contains "$ml" "backup-t2"
   assert_contains "$ml" "does-not-exist.git"
 fi
+
+# MUST-1：写日志之前必须确认那个 tier 目录**确为本仓库准备过**。这条路径曾经两次把
+# 夹具的日志写进用户真实的 /d/SDD-backups-fallback/ —— 因为 hook 从
+# SDD_FULLAUTO_TIER* 解析 tier，变量缺失时落**默认值**，而那里是用户真实的备份目录。
+# 生产后果更隐蔽：用户自定义 tier 时日志写到默认 tier，而 audit 查的是配置的那个 ——
+# "镜像为什么断了"这条唯一的留痕，永远查不到。
+t_begin "post-commit: tier 目录不是本仓库的 → 日志退回 .git/，且绝不在那里写/建目录"
+r_foreign=$(hooked_repo)
+foreign_base=$(fa_tmp)
+foreign_tier="$foreign_base/$(basename "$r_foreign")"
+mkdir -p "$foreign_tier"
+printf '/some/other/repo\n' > "$foreign_tier/.repo-root"        # 别人的标记
+( cd "$r_foreign" && git remote set-url backup-t2 "$(fa_tmp)/does-not-exist-2.git" ) >/dev/null 2>&1
+out=$( cd "$r_foreign" && printf 'se\n' > se.txt && git add -A \
+    && env SDD_FULLAUTO_TIER2="$foreign_base" git commit -qm se 2>&1 )
+assert_contains "$out" "is not this repo's backup dir"          # 拒绝了要说出来
+# 正面控制：那个目录**确实存在**（否则下面那条"没有日志"可能只是因为它不在）
+if [ -d "$foreign_tier" ]; then t_ok; else t_fail "夹具没造出来：$foreign_tier 不存在"; fi
+assert_no_file "$foreign_tier/mirror-errors.log"
+# 日志确实落到兜底位置（"退回 .git/"不是一句空话）
+assert_file "$r_foreign/.git/sdd-fullauto-mirror-errors.log"
+assert_contains "$(cat "$r_foreign/.git/sdd-fullauto-mirror-errors.log" 2>/dev/null)" "mirror push FAILED"
+
+t_begin "post-commit: tier 目录不存在时不再把它造出来（mkdir 会让'目录在'自证）"
+missing_base="$(fa_tmp)/never-created"
+( cd "$r_foreign" && printf 'mk\n' > mk.txt && git add -A \
+    && env SDD_FULLAUTO_TIER2="$missing_base" git commit -qm mk ) >/dev/null 2>&1
+assert_no_file "$missing_base/$(basename "$r_foreign")"
 ( cd "$repo" && git remote set-url backup-t2 "$mirror" ) >/dev/null 2>&1
 out=$( cd "$repo" && printf 'five\n' > five.txt && git add -A && git commit -qm five 2>&1 )
 assert_contains "$out" "mirrored -> backup-t2"
@@ -235,6 +277,52 @@ if [ "$rc" -eq 0 ]; then t_fail "fail-closed violated: push was allowed"; else t
 assert_contains "$out" "DENIED (fail-closed)"
 assert_contains "$out" "HOOK FAILURE"
 assert_not_contains "$out" "possible credential"
+
+# MUST-2：`aaa30b5` 加进来的 gawk 检查曾经**零覆盖**（那一次派发把改动限制在一个文件
+# 里，测试用例被撤掉了）。它自己的变异实验说明：只断言 rc 是空洞的 —— 任何失败路径都
+# 让 rc≠0 —— 承载重量的判据是**消息**。所以这里钉的是那句话。
+t_begin "pre-push: gawk 不可用（PATH 上是个坏二进制）→ fail-closed 且点名 gawk"
+# 存在性不等于可用：PATH 上有个叫 gawk 的东西（shim、半装、坏二进制）在这条路上与
+# "不存在"一样致命，所以钩子跑一次最小程序**实证**它。这里把 rc=1 的 gawk 放在最前。
+gawkshim=$(fa_tmp)/gawk-shim
+mkdir -p "$gawkshim"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$gawkshim/gawk"
+chmod +x "$gawkshim/gawk"
+rg=$(hooked_repo)
+# 必须是一次**真的更新**：post-commit 刚把提交镜像过一遍，直接推 HEAD 会被 git 判成
+# already up-to-date 而根本不喂 stdin 给钩子 —— 那样"被拒绝"什么都证明不了。
+( cd "$rg" && git remote remove backup-t2 ) >/dev/null 2>&1
+( cd "$rg" && printf 'gk\n' > gk.txt && git add -A && git commit -qm gk ) >/dev/null 2>&1
+m4=$(fa_tmp)/gawk.git
+git init -q --bare "$m4"
+( cd "$rg" && git remote add backup-t2 "$m4" ) >/dev/null 2>&1
+out=$( cd "$rg" && PATH="$gawkshim:$PATH" git push backup-t2 HEAD 2>&1 ); rc=$?
+if [ "$rc" -eq 0 ]; then t_fail "gawk 不可用时推送被放行了"; else t_ok; fi
+assert_contains "$out" "DENIED (fail-closed)"
+assert_contains "$out" "gawk is required"
+assert_contains "$out" "HOOK FAILURE"              # 是钩子故障，不是凭据命中
+assert_not_contains "$out" "possible credential"
+# 非空洞的正面控制：**同一个夹具、同一个 shim**，把 rc 那条断言换成"消息里有没有
+# gawk is required"的变异版本 —— 它必须红。这一条证明上面那句话来自这条代码路径，
+# 而不是来自"钩子恰好失败了"。
+mutsrc=$(fa_tmp)/mut-push
+mutlib=$(fa_tmp)/mutlib
+cp -r "$libdir" "$mutlib"
+sed 's/gawk is required/backup subsystem unavailable/' "$repo_src/scripts/hooks/pre-push" > "$mutsrc" 2>/dev/null
+if [ -s "${mutsrc:-/nonexistent}" ]; then
+  rmut=$(make_tmp_repo)
+  mkdir -p "$rmut/.git/hooks"
+  sed "s|__SDD_LIB_DIR__|$mutlib|g" "$mutsrc" > "$rmut/.git/hooks/pre-push"
+  chmod +x "$rmut/.git/hooks/pre-push"
+  m5=$(fa_tmp)/gawk2.git
+  git init -q --bare "$m5"
+  ( cd "$rmut" && git remote add backup-t2 "$m5" ) >/dev/null 2>&1
+  out2=$( cd "$rmut" && PATH="$gawkshim:$PATH" git push backup-t2 HEAD 2>&1 ); rc2=$?
+  if [ "$rc2" -eq 0 ]; then t_fail "变异版本竟然放行了推送"; else t_ok; fi
+  assert_not_contains "$out2" "gawk is required"
+else
+  t_fail "变异夹具没造出来（sed 没产出 ${mutsrc:-?}）"
+fi
 
 t_begin "pre-push: 删除分支（local_sha 全 0）放行"
 out=$( cd "$repo" && git push --quiet backup-t2 :refs/heads/nonexistent >/dev/null 2>&1 ); rc=$?

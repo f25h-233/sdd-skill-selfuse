@@ -82,6 +82,26 @@
 # project exists to prevent.
 # shellcheck shell=bash
 
+# FA_SECRETSCAN_IGNORE 是**会话自己就能种下**的环境变量：任何它能写的 shell rc 文件
+# 都能 export 它，而扫描器在命中/通过时印的是**固定文案** —— 不把它写进输出，读者
+# 完全看不出扫描范围被缩小了。这与被删掉的 SDD_FULLAUTO_SKIP_MIRROR 是同一性质
+# （"唯一证据脚本可以被无条件削弱而输出不变"），差别只在于它是**精确路径**白名单
+# 而不是总开关，所以严重度略低。
+#
+# 处置：不 unset 它（合法的 allow-list 用法要留着 —— 用户可能真的在仓库里放了一个
+# 看着像密钥的测试样本），而是**在证据行里如实报出来**。看到 `OK secrets` 的人因此
+# 知道这一遍少扫了什么。
+# -> stdout 一段可以直接拼进详情行的注释；变量没设时输出为空串
+fa_secret_ignore_note() {
+  local ig=${FA_SECRETSCAN_IGNORE:-}
+  [ -n "$ig" ] || return 0
+  if [ -f "$ig" ]; then
+    printf ' [FA_SECRETSCAN_IGNORE=%s is in force: the paths listed there were SKIPPED]' "$ig"
+  else
+    printf ' [FA_SECRETSCAN_IGNORE=%s is set but is not a file: nothing was skipped]' "$ig"
+  fi
+}
+
 # 规则文件与本库同目录。用 BASH_SOURCE 而不是 $0，这样从 hook 里被 source
 # 时仍能正确定位。
 fa_secret_rules_file() {
