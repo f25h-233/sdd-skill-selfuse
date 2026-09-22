@@ -38,30 +38,9 @@ usage() {
   printf 'usage: sdd-fullauto-prepare [--repo DIR] [--label LABEL]\n' >&2
 }
 
-# 渲染 hook 模板：把 __SDD_LIB_DIR__ 换成真实库目录，逐行写出去。
-#
-# 只走"匹配"，不走"替换串"。两个都实测过的坑：
-#  * sed 的替换串里 `&` = 整个匹配文本，`|` 会顶掉分隔符。库路径含 `&` 时实测渲染出
-#    lib="/d/has__SDD_LIB_DIR__x" —— 占位符被塞了回去，rc=0、无任何诊断。装出来的
-#    hook 指向不存在的目录：pre-push 从此拒绝每一次推送，post-commit 静默停止镜像。
-#  * bash 的 ${line//pat/repl} **同样如此**：patsub_replacement 自 bash 5.2 起默认
-#    开启（本机 bash 5.3.15 实测 `&` → 匹配文本）。"改用 bash 替换"并不等于修好。
-# 下面只用 ${var%%pat*} 与 ${var#*pat}：元字符只出现在**模式侧**，结果侧是纯粹的
-# 变量拼接，没有任何解释通道，任何路径都原样落地。
-render_hook() {
-  local tpl=$1 libdir=$2 line rest out
-  [ -r "$tpl" ] || return 1
-  # 末行无换行也要处理：read 在 EOF 且无分隔符时返回非零，`|| [ -n "$line" ]` 把它接住。
-  while IFS= read -r line || [ -n "$line" ]; do
-    rest=$line
-    out=""
-    while case "$rest" in *__SDD_LIB_DIR__*) true ;; *) false ;; esac; do
-      out="$out${rest%%__SDD_LIB_DIR__*}$libdir"
-      rest=${rest#*__SDD_LIB_DIR__}
-    done
-    printf '%s\n' "$out$rest"
-  done < "$tpl" || return 1
-}
+# 渲染 hook 模板用的是库里的 fa_render_hook（common.sh）。**这里曾经有一份同名副本**，
+# preflight 也有另一份；三份实现靠"改之前先看另一个文件"的注释互相约束 —— 那是约定，
+# 不是机制。现在只有一份，装 hook 与校验 hook 用同一个算法。
 
 repo_arg=""
 label=""
@@ -193,7 +172,7 @@ for t in "$tier1" "$tier2"; do
   # "目标不可写"。判据是本地 ref 的存在性，不去解析 git 的（可本地化的）文案。
   if [ -n "$(git for-each-ref --count=1 2>/dev/null)" ]; then
     if ! err=$(git push --quiet --mirror "$rname" 2>&1); then
-      fatal 3 "step 3 (mirror) FAILED: initial push to $rname ($mirror) did not land — the mirror exists but holds no refs, so nothing would survive a disk loss. git said: ${err:-<no output>}"
+      fatal 3 "step 3 (mirror) FAILED: initial push to $rname ($mirror) did not land — nothing usable would survive a disk loss from there. git said: ${err:-<no output>}"
     fi
     # ---- 6'. 镜像演练（第 6 步的镜像那一半，紧跟它的 push）----
     # 只在这里做：镜像刚被喂满，"能不能从它恢复出一棵真的树"是此刻唯一有意义的判据。
@@ -276,7 +255,7 @@ hook_dir="$root/.git/hooks"
 for h in post-commit pre-push; do
   tpl="$here/hooks/$h"
   [ -f "$tpl" ] || { fa_die "hook template missing: $tpl"; exit 1; }
-  render_hook "$tpl" "$here/sdd-fullauto-lib" > "$hook_dir/$h" \
+  fa_render_hook "$tpl" "$here/sdd-fullauto-lib" > "$hook_dir/$h" \
     || fatal 3 "cannot install hook: $h"
   chmod +x "$hook_dir/$h" 2>/dev/null
 done

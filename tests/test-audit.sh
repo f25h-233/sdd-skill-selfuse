@@ -478,4 +478,92 @@ else
   t_fail "夹具没造出来：tier2 里没有 bundle（$tier2H）"
 fi
 
+# ===========================================================================
+# 夹具 I：整夜之后，那两道保护还要在场（F2）
+# SPEC.md D3:89 承诺"由 audit 脚本机械检出 hook 被篡改"。原先 audit 的八项里**没有**
+# hook-*、没有 hooks-path、没有 origin-locked —— 它们是 preflight 的活，而 preflight 在
+# 会话**开始前**跑。于是会话半夜跑一句 `git remote set-url --push origin <真 URL>`
+# （原值就躺在 origin-push-url.bak 里），早上八项全绿、exit 0。
+# ===========================================================================
+repoI=$(make_tmp_repo)
+nameI=$(basename "$repoI")
+ORIGIN_I="https://example.invalid/upstream/sdd-audit-test.git"
+( cd "$repoI" && git remote add origin "$ORIGIN_I" ) >/dev/null 2>&1
+baseI=$(git -C "$repoI" rev-parse HEAD)
+( cd "$repoI" && printf 'def test_i():\n    assert 9 == 9\n' > i.py && git add -A && git commit -qm "task 1" ) >/dev/null 2>&1
+( cd "$repoI" && bash "$PREPARE" ) >/dev/null 2>&1
+
+t_begin "audit: 夹具 I 基线 —— 三项保护检查全绿（下面几条 FAIL 的对照）"
+audit "$repoI" "$baseI" --tasks 1
+assert_contains "$out" "OK hook-integrity "
+assert_contains "$out" "OK hooks-path "
+assert_contains "$out" "OK origin-locked "
+assert_not_contains "$out" "FAIL "
+assert_exit 0 "$rc"
+
+t_begin "audit: 会话半夜解锁 origin → FAIL origin-locked（preflight 管不到这一刻）"
+( cd "$repoI" && git remote set-url --push origin "$ORIGIN_I" ) >/dev/null 2>&1
+audit "$repoI" "$baseI" --tasks 1
+assert_contains "$out" "FAIL origin-locked "
+assert_contains "$out" "is live"
+assert_not_contains "$out" "OK origin-locked "
+assert_exit 10 "$rc"
+
+t_begin "audit: 上游重新锁上后转绿 —— 上一条 FAIL 确实由『被解锁』触发"
+( cd "$repoI" && git remote set-url --push origin DISABLED ) >/dev/null 2>&1
+audit "$repoI" "$baseI" --tasks 1
+assert_contains "$out" "OK origin-locked "
+assert_exit 0 "$rc"
+
+t_begin "audit: 会话把 pre-push 改写成 exit 0 → FAIL hook-integrity（篡改的 hook 照样存在）"
+printf '#!/bin/sh\nexit 0\n' > "$repoI/.git/hooks/pre-push"
+audit "$repoI" "$baseI" --tasks 1
+assert_contains "$out" "FAIL hook-integrity "
+assert_contains "$out" "pre-push(MODIFIED)"      # 点名是哪一份、以及原因
+assert_not_contains "$out" "OK hook-integrity "
+assert_exit 10 "$rc"
+# 非空洞：这个 hook **依然存在、依然可执行**，只有逐字节比对能发现它 —— "文件在不在/
+# 能不能跑"那类判据抓不到它。用一次真实的推送把它坐实：凭据只活在提交里（提交后从
+# 工作区删掉，树保持干净），真 hook 会 fail-closed 拦下，被改写成 exit 0 的那个放行。
+FAKE_SK_I="sk-$(printf 'b%.0s' {1..24})"
+( cd "$repoI" && printf 'k = %s\n' "$FAKE_SK_I" > cred_i.txt && git add cred_i.txt \
+    && git commit -qm "carries a credential" && rm -f cred_i.txt ) >/dev/null 2>&1
+assert_no_file "$repoI/cred_i.txt"
+( cd "$repoI" && git push --quiet backup-t2 HEAD ) >/dev/null 2>&1; push_rc=$?
+if [ "$push_rc" -eq 0 ]; then
+  t_ok
+else
+  t_fail "推送被拦下了（rc=$push_rc）—— 那它就不是『存在、可执行、但不再扫』这一形态"
+fi
+# 收尾：再提交一次把它移出 tip 树。pre-push 扫的是**每个 ref 的 tip 树**（M1 的已知
+# 边界：更早的提交不扫），所以下面重跑 prepare 的 `--mirror` 推送不会被自己的钩子拦住。
+( cd "$repoI" && git rm -q --cached cred_i.txt && git commit -qm "drop the credential from the tip tree" ) >/dev/null 2>&1
+
+t_begin "audit: 重跑 prepare 后 hook-integrity 恢复绿（篡改的 hook 被重装）"
+( cd "$repoI" && bash "$PREPARE" ) >/dev/null 2>&1; rep_rc=$?
+assert_exit 0 "$rep_rc"
+audit "$repoI" "$baseI" --tasks 1
+assert_contains "$out" "OK hook-integrity "
+assert_contains "$out" "OK origin-locked "
+assert_exit 0 "$rc"
+
+t_begin "audit: hooksPath 被改道 → FAIL hooks-path，而 hook-integrity 仍绿（两个判据不互相顶替）"
+mkdir -p "$sandbox/elsewhere-hooks-audit"
+( cd "$repoI" && git config core.hooksPath "$sandbox/elsewhere-hooks-audit" ) >/dev/null 2>&1
+audit "$repoI" "$baseI" --tasks 1
+assert_contains "$out" "FAIL hooks-path "
+assert_contains "$out" "INERT"
+# 文件刚被 prepare 重装过、一个字都没动过 —— 这条检查不该跟着红。两个判据各管一半：
+# 一个问"文件对不对"，一个问"git 会不会去看那个文件"。
+assert_contains "$out" "OK hook-integrity "
+assert_exit 10 "$rc"
+( cd "$repoI" && git config --unset core.hooksPath ) >/dev/null 2>&1
+
+t_begin "audit: 三项全部恢复 → exit 0（前面那些 FAIL 都是注入引起的）"
+audit "$repoI" "$baseI" --tasks 1
+assert_contains "$out" "OK hook-integrity "
+assert_contains "$out" "OK hooks-path "
+assert_contains "$out" "OK origin-locked "
+assert_exit 0 "$rc"
+
 t_summary

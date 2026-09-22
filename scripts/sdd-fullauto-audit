@@ -358,6 +358,40 @@ else
   pass mirror-log "no mirror failure recorded"
 fi
 
+# --- hook-integrity / hooks-path / origin-locked ---
+# 这三项是"整夜守着的两道保护"，而它们**只存在于 preflight**：preflight 在会话**开始
+# 前**证明过它们在位，此后无人复核。于是这条路上的失效形态是：会话半夜跑一句
+#   `git remote set-url --push origin <真 URL>`      （原值就躺在 origin-push-url.bak 里）
+# 或者 `rm .git/hooks/pre-push` / 把它改写成 `exit 0`，把整夜成果推上公开上游，
+# 而早上八项全绿、exit 0。mirror-synced 只能抓"镜像停了"，抓不到"扫描器被拆了"。
+# SPEC.md D3:89 承诺"由 audit 脚本机械检出 hook 被篡改"—— 这三项就是那句承诺
+# （原先 audit 里一项都没有）。
+# 判据与措辞全部来自库里与 preflight 共用的实现：同一块磁盘上的同一句话，两个工具
+# 必须给出同一个答案。
+hooks_dir="$root/.git/hooks"
+
+integrity=$(fa_hook_integrity "$hooks_dir" "$here/sdd-fullauto-lib" "$here/hooks")
+integrity_rc=$?
+if [ "$integrity_rc" -eq 0 ]; then
+  pass hook-integrity ".git/hooks/post-commit,.git/hooks/pre-push match the shipped templates"
+else
+  fail hook-integrity "installed hook differs from the shipped template:$integrity"
+fi
+
+hp_detail=$(fa_hooks_path_state "$root"); hp_rc=$?
+if [ "$hp_rc" -eq 0 ]; then
+  pass hooks-path "$hp_detail"
+else
+  fail hooks-path "$hp_detail"
+fi
+
+op_detail=$(fa_origin_push_state "$root"); op_rc=$?
+if [ "$op_rc" -eq 0 ]; then
+  pass origin-locked "$op_detail"
+else
+  fail origin-locked "$op_detail"
+fi
+
 # --- bundle-fresh ---
 # 三件事，缺一条这条检查就可能报一份它证不出来的平安：
 #

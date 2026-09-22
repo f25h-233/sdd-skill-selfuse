@@ -20,8 +20,6 @@ here=$( cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P )
 
 max_age=${SDD_FULLAUTO_MAX_AGE:-3600}
 fails=0
-tmpf=""
-trap '[ -n "$tmpf" ] && rm -f "$tmpf"' EXIT
 
 # §2.4 的输出契约是 `<OK|FAIL> <check-id> <详情>`，**单空格**分隔。
 # 计划骨架里写的是 `printf 'OK   %s %s\n'`（三空格对齐）—— 它与契约、以及计划自己
@@ -236,50 +234,14 @@ for h in post-commit pre-push; do
 done
 
 # --- hook-integrity ---
-# 已安装的 hook 必须与"现在渲染出来的模板"逐字节一致：这是唯一能发现 hook 被
-# 篡改（包括 AI 自己顺手改掉）的检查 —— 篡改过的 hook 照样可执行、照样存在。
-#
-# 渲染必须与 prepare 装 hook 时用的渲染**逐字节一致**，所以这里是 prepare 里
-# render_hook 的同一份算法。为什么不走 sed：`&` 在 sed 的**替换串**里等于"整个匹配"
-# （实测：路径 /x/amp&dir 渲染成 /x/amp__SDD_LIB_DIR__dir —— 占位符被塞了回去，
-# 指向一个不存在的目录），而本检查会把这**次渲染自己的错误**报成"hook 被篡改"。
-# 只做前缀剥离 + 拼接：元字符只允许出现在模式侧，结果侧没有任何解释通道。
-# 改这个函数之前先看 scripts/sdd-fullauto-prepare 里的同名函数，两者必须同步。
-render_hook() {
-  local tpl=$1 libdir=$2 line rest out
-  [ -r "$tpl" ] || return 1
-  # 末行无换行也要处理：read 在 EOF 且无分隔符时返回非零，`|| [ -n "$line" ]` 接住它。
-  while IFS= read -r line || [ -n "$line" ]; do
-    rest=$line
-    out=""
-    while case "$rest" in *__SDD_LIB_DIR__*) true ;; *) false ;; esac; do
-      out="$out${rest%%__SDD_LIB_DIR__*}$libdir"
-      rest=${rest#*__SDD_LIB_DIR__}
-    done
-    printf '%s\n' "$out$rest"
-  done < "$tpl" || return 1
-}
+# 已安装的 hook 必须与"现在渲染出来的模板"逐字节一致：这是唯一能发现 hook 被篡改
+# （包括 AI 自己顺手改掉）的检查 —— 篡改过的 hook 照样可执行、照样存在。
+# 渲染与比对都在库里（fa_hook_integrity / fa_render_hook）：prepare 装 hook 用的是
+# 同一份渲染，audit 早上校验用的也是同一份 —— 三处一个算法，谁也不再各写一遍。
 integrity=""
-for h in post-commit pre-push; do
-  tpl="$here/hooks/$h"
-  inst="$hook_dir/$h"
-  if [ ! -f "$tpl" ]; then integrity="$integrity $h(template-missing)"; continue; fi
-  if [ ! -f "$inst" ]; then integrity="$integrity $h(not-installed)"; continue; fi
-  if [ -z "$tmpf" ]; then
-    tmpf=$(mktemp) || { integrity="$integrity $h(no-temp-file)"; continue; }
-  fi
-  if ! render_hook "$tpl" "$here/sdd-fullauto-lib" > "$tmpf"; then
-    integrity="$integrity $h(render-failed)"; continue
-  fi
-  diff -q "$tmpf" "$inst" >/dev/null 2>&1
-  diff_rc=$?
-  case "$diff_rc" in
-    0) ;;
-    1) integrity="$integrity $h(MODIFIED)" ;;
-    *) integrity="$integrity $h(cannot-compare rc=$diff_rc)" ;;
-  esac
-done
-if [ -z "$integrity" ]; then
+integrity=$(fa_hook_integrity "$hook_dir" "$here/sdd-fullauto-lib" "$here/hooks")
+integrity_rc=$?
+if [ "$integrity_rc" -eq 0 ]; then
   # 措辞只声明"那两个**文件**与模板一致"，不声明"hook 是活的"：core.hooksPath
   # 一旦被设成别处，git 完全不看 .git/hooks —— 文件再正确也不会跑。该判据由下面
   # 的 hooks-path 独立负责，这里的详情不能替它打包票。
@@ -292,43 +254,15 @@ fi
 # git 一旦有 core.hooksPath，就**完全不看** .git/hooks：装在里面的两个 hook 会集体
 # 失效（不镜像、不扫密钥），而上面三条 hook-* 检查照样全绿 —— 文件确实在、确实与模板
 # 一致、确实可执行。这正是本项目反复出现的失败形状：全绿，但什么都没在跑。
-# 所以这里独立问 git 配置本身。
-#
-# **判据是"unset 才算默认"，不是"空值算默认"。** 这两个状态 git 分得很清：
-#   * unset（`git config --get` 退出 1）→ git 用 $GIT_DIR/hooks，安全，pass；
-#   * **空串**（rc=0、stdout 为空）→ git 认为这个键**设置了**，于是整个
-#     $GIT_DIR/hooks 被忽略。实测：probe post-commit 在 core.hooksPath=''
-#     下一次也没跑（marker 0 字节），同一份仓库 --unset 之后立刻就跑（3 字节）。
-#     而空串恰恰是"重置"这个键时最常见的落点（脚本、GUI、`git config
-#     core.hooksPath ""`），所以它是最该拦的状态，不是最该放行的状态。
-#   * 空白、别的目录、不存在的路径、相对路径 —— 一律 FAIL，除非它确实解析到
-#     本仓库的 .git/hooks。
-# 详情行必须如实说**找到了什么**，值在就不能说 "unset"（旧版本对空值印的正是
-# "core.hooksPath is unset"，一句闸门自己证不出来的假话）。
-hp=$(git config --get core.hooksPath 2>/dev/null); hp_rc=$?
-if [ "$hp_rc" -eq 1 ]; then
-  pass hooks-path "core.hooksPath is unset — .git/hooks is in force"
-elif [ "$hp_rc" -ne 0 ]; then
-  # 读配置本身失败（配置损坏、权限…）：不能假装它没设 —— 失败关闭。
-  fail hooks-path "cannot read core.hooksPath (git config rc=$hp_rc) — refusing to assume it is unset"
-elif [ -z "$hp" ]; then
-  fail hooks-path "core.hooksPath is set to an EMPTY value — git ignores .git/hooks entirely, so both installed hooks are INERT (unset it to restore them)"
+# 所以这里独立问 git 配置本身。判据与措辞都来自 fa_hooks_path_state（audit 早上问的是
+# 同一句话：文件在不在、跑没跑，两个时间点都要一个答案）。
+hp_detail=""
+hp_detail=$(fa_hooks_path_state "$root")
+hp_rc=$?
+if [ "$hp_rc" -eq 0 ]; then
+  pass hooks-path "$hp_detail"
 else
-  # 两侧都归一化后再比：本机 MSYS 会把传给原生 git 的 POSIX 路径翻成 C:/...，
-  # 配置里存的是哪一种写法取决于谁写的它，字符串直接比会假红（实测 remote URL 同此）。
-  # 归一化从仓库根起算，相对路径（.husky 这类）才和 git 的解析口径一致。
-  # 存在性不另用 `[ -d "$hp" ]` 判：那是相对**当前目录**的，而 git 的相对路径
-  # 口径是相对工作区根（下面这个 cd 链就是权威版本），多一个判据只会多一种意见。
-  hp_norm=""
-  hp_norm=$( cd "$root" 2>/dev/null && cd "$hp" 2>/dev/null && pwd -P 2>/dev/null )
-  default_norm=$( cd "$root/.git/hooks" 2>/dev/null && pwd -P 2>/dev/null )
-  if [ -n "$hp_norm" ] && [ "$hp_norm" = "$default_norm" ]; then
-    pass hooks-path "core.hooksPath='$hp' resolves to this repo's .git/hooks — accepted"
-  elif [ -z "$hp_norm" ]; then
-    fail hooks-path "core.hooksPath='$hp' does not resolve to a directory — the installed hooks are INERT"
-  else
-    fail hooks-path "core.hooksPath='$hp' is not this repo's .git/hooks ('$default_norm') — the installed hooks are INERT"
-  fi
+  fail hooks-path "$hp_detail"
 fi
 
 # --- secrets ---
@@ -343,15 +277,16 @@ esac
 
 # --- origin-locked ---
 # origin 不存在 = 没有上游 = 没有可污染的东西，记 pass —— 但**必须在详情里说清**，
-# 否则用户会以为这一项漏检了。
-origin_push=$(git remote get-url --push origin 2>/dev/null)
-origin_rc=$?
-if [ "$origin_rc" -ne 0 ]; then
-  pass origin-locked "no origin remote (nothing to pollute)"
-elif [ "$origin_push" = "DISABLED" ]; then
-  pass origin-locked "origin push URL is DISABLED"
+# 否则用户会以为这一项漏检了。判据与措辞来自 fa_origin_push_state（audit 早上问的是
+# 同一句话）。这里问的是"**会话开始前**上游锁上了没有"；"整夜之后还锁着吗"由 audit
+# 负责 —— 会话自己可以把 origin 解开（`origin-push-url.bak` 里就存着原值）。
+op_detail=""
+op_detail=$(fa_origin_push_state "$root")
+op_rc=$?
+if [ "$op_rc" -eq 0 ]; then
+  pass origin-locked "$op_detail"
 else
-  fail origin-locked "origin push URL is live: $origin_push"
+  fail origin-locked "$op_detail"
 fi
 
 printf '\n'

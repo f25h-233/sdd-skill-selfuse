@@ -163,6 +163,145 @@ fa_mirror_check() {
   return 0
 }
 
+# 渲染 hook 模板：把 __SDD_LIB_DIR__ 换成真实库目录，逐行写出去。
+#
+# 只走"匹配"，不走"替换串"。两个都实测过的坑：
+#  * sed 的替换串里 `&` = 整个匹配文本，`|` 会顶掉分隔符。库路径含 `&` 时实测渲染出
+#    lib="/d/has__SDD_LIB_DIR__x" —— 占位符被塞了回去，rc=0、无任何诊断。装出来的
+#    hook 指向不存在的目录：pre-push 从此拒绝每一次推送，post-commit 静默停止镜像。
+#  * bash 的 ${line//pat/repl} **同样如此**：patsub_replacement 自 bash 5.2 起默认
+#    开启（本机 bash 5.3.15 实测 `&` → 匹配文本）。"改用 bash 替换"并不等于修好。
+# 下面只用 ${var%%pat*} 与 ${var#*pat}：元字符只出现在**模式侧**，结果侧是纯粹的
+# 变量拼接，没有任何解释通道，任何路径都原样落地。
+#
+# **全项目只有这一份实现。** prepare 用它装 hook，preflight 与 audit 用它渲染出"现在
+# 应该长什么样"再与磁盘上的比对 —— 三处必须是同一个算法，否则校验会把**渲染自己的
+# 错误**报成"hook 被篡改"，而那种假红会让人去改一个本来是对的 hook。
+fa_render_hook() {
+  local tpl=$1 libdir=$2 line rest out
+  [ $# -eq 2 ] || return 2
+  [ -r "$tpl" ] || return 1
+  # 末行无换行也要处理：read 在 EOF 且无分隔符时返回非零，`|| [ -n "$line" ]` 把它接住。
+  while IFS= read -r line || [ -n "$line" ]; do
+    rest=$line
+    out=""
+    while case "$rest" in *__SDD_LIB_DIR__*) true ;; *) false ;; esac; do
+      out="$out${rest%%__SDD_LIB_DIR__*}$libdir"
+      rest=${rest#*__SDD_LIB_DIR__}
+    done
+    printf '%s\n' "$out$rest"
+  done < "$tpl" || return 1
+}
+
+# 已安装的两个 hook 与"现在渲染出来的模板"逐字节比对。这是唯一能发现 hook 被篡改
+# （包括 AI 自己顺手改掉）的判据 —— 篡改过的 hook 照样存在、照样可执行、照样能被
+# `hook-post-commit` 那种"文件在不在"的检查放行。
+# 措辞只声明"那两个**文件**与模板一致"，不声明"hook 是活的"：core.hooksPath 一旦被
+# 设成别处，git 完全不看 .git/hooks，文件再正确也不会跑 —— 那一半由 fa_hooks_path_state
+# 独立负责，两个判据都不替对方打包票。
+# -> stdout 空 = 一致；否则以空格分隔的 "<hook>(<原因>)"；rc 0 / 1（有差异）/ 2
+fa_hook_integrity() {
+  local hdir=$1 libdir=$2 tpldir=$3 tmpf="" h tpl inst rc out=""
+  [ $# -eq 3 ] || return 2
+  tmpf=$(mktemp 2>/dev/null) || { printf ' all(no-temp-file)'; return 1; }
+  for h in post-commit pre-push; do
+    tpl="$tpldir/$h"
+    inst="$hdir/$h"
+    if [ ! -f "$tpl" ]; then out="$out $h(template-missing)"; continue; fi
+    if [ ! -f "$inst" ]; then out="$out $h(not-installed)"; continue; fi
+    if ! fa_render_hook "$tpl" "$libdir" > "$tmpf" 2>/dev/null; then
+      out="$out $h(render-failed)"
+      continue
+    fi
+    diff -q "$tmpf" "$inst" >/dev/null 2>&1
+    rc=$?
+    case "$rc" in
+      0) ;;
+      1) out="$out $h(MODIFIED)" ;;
+      *) out="$out $h(cannot-compare rc=$rc)" ;;
+    esac
+  done
+  rm -f "$tmpf" 2>/dev/null
+  printf '%s' "$out"
+  [ -z "$out" ] && return 0
+  return 1
+}
+
+# core.hooksPath 的实际状态。git 一旦有它就**完全不看** .git/hooks：装在里面的两个
+# hook 会集体失效（不镜像、不扫密钥），而"文件在不在/内容对不对/可不可执行"三条检查
+# 照样全绿 —— 本项目反复出现的失败形状：全绿，但什么都没在跑。
+#
+# **判据是"unset 才算默认"，不是"空值算默认"。** 这两个状态 git 分得很清：
+#   * unset（`git config --get` 退出 1）→ git 用 $GIT_DIR/hooks，安全，pass；
+#   * **空串**（rc=0、stdout 为空）→ git 认为这个键**设置了**，整个 $GIT_DIR/hooks 被
+#     忽略。实测：probe post-commit 在 core.hooksPath='' 下一次也没跑（marker 0 字节），
+#     同一份仓库 --unset 之后立刻就跑（3 字节）。空串恰恰是"重置"这个键时最常见的
+#     落点（脚本、GUI、`git config core.hooksPath ""`），所以它最该拦，不是最该放行。
+#   * 空白、别的目录、不存在的路径、相对路径 —— 一律 FAIL，除非它确实解析到本仓库
+#     的 .git/hooks。
+# 详情行必须如实说**找到了什么**：值在就不能说 "unset"。
+# -> stdout 详情（rc 0 给 OK 行、rc 1 给 FAIL 行）；0 / 1 / 2
+fa_hooks_path_state() {
+  local root=$1 hp hp_rc hp_norm default_norm
+  [ $# -eq 1 ] || return 2
+  hp=$(git -C "$root" config --get core.hooksPath 2>/dev/null); hp_rc=$?
+  if [ "$hp_rc" -eq 1 ]; then
+    printf 'core.hooksPath is unset — .git/hooks is in force'
+    return 0
+  fi
+  if [ "$hp_rc" -ne 0 ]; then
+    # 读配置本身失败（配置损坏、权限…）：不能假装它没设 —— 失败关闭。
+    printf 'cannot read core.hooksPath (git config rc=%s) — refusing to assume it is unset' "$hp_rc"
+    return 1
+  fi
+  if [ -z "$hp" ]; then
+    printf 'core.hooksPath is set to an EMPTY value — git ignores .git/hooks entirely, so both installed hooks are INERT (unset it to restore them)'
+    return 1
+  fi
+  # 两侧都归一化后再比：本机 MSYS 会把传给原生 git 的 POSIX 路径翻成 C:/...，配置里存
+  # 的是哪一种写法取决于谁写的它，字符串直接比会假红（remote URL 同此）。归一化从仓库
+  # 根起算 —— git 解析相对值的口径就是工作区根。
+  hp_norm=$( cd "$root" 2>/dev/null && cd "$hp" 2>/dev/null && pwd -P 2>/dev/null )
+  default_norm=$( cd "$root/.git/hooks" 2>/dev/null && pwd -P 2>/dev/null )
+  if [ -n "$hp_norm" ] && [ "$hp_norm" = "$default_norm" ]; then
+    printf "core.hooksPath='%s' resolves to this repo's .git/hooks — accepted" "$hp"
+    return 0
+  fi
+  if [ -z "$hp_norm" ]; then
+    printf "core.hooksPath='%s' does not resolve to a directory — the installed hooks are INERT" "$hp"
+    return 1
+  fi
+  printf "core.hooksPath='%s' is not this repo's .git/hooks ('%s') — the installed hooks are INERT" "$hp" "$default_norm"
+  return 1
+}
+
+# origin 的 push URL 状态。上游可推 = 整夜成果可能被推到公开上游，所以那是 FAIL。
+# "origin 不存在 = 没有上游 = 没有可污染的东西"是 pass，但**详情必须说清**，否则读者
+# 会以为这一项漏检了。没有 push URL 的 origin 同理：目标已经达成（prepare 对同一形态
+# 也只 warn），只是没有原值可存档 —— 判 pass 并说明。
+# -> stdout 详情（rc 0 给 OK 行、rc 1 给 FAIL 行）；0 / 1 / 2
+fa_origin_push_state() {
+  local root=$1 op op_rc
+  [ $# -eq 1 ] || return 2
+  # `--push` 而不是默认（fetch）URL：`url.<base>.pushInsteadOf` 会把 push 重定向到
+  # 别处，而"能不能推上游"问的正是**实际生效**的那一个。
+  op=$(git -C "$root" remote get-url --push origin 2>/dev/null); op_rc=$?
+  if [ "$op_rc" -ne 0 ]; then
+    printf 'no origin remote (nothing to pollute)'
+    return 0
+  fi
+  if [ "$op" = "DISABLED" ]; then
+    printf 'origin push URL is DISABLED'
+    return 0
+  fi
+  if [ -z "$op" ]; then
+    printf 'origin exists but has no push URL — nothing can be pushed upstream'
+    return 0
+  fi
+  printf 'origin push URL is live: %s' "$op"
+  return 1
+}
+
 # 建目录 + 写/校验 .repo-root 标记。两道拒绝，都是防"静默错误备份"：
 #  1) 备份目录落在工作区内 —— `git add -A` 会把整份备份（含 bare mirror）
 #     一并提交并推送。这正是本项目存在的理由（SPEC §3 D1 自造泄露），
