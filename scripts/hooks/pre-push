@@ -15,6 +15,12 @@
 # reported "clean" for both while the credential reached the remote. Scanning the
 # checkout instead of the push is the failure mode this scope choice prevents.
 #
+# REQUIRES gawk. The blob stream is split by a single gawk process (RS = "\0" for
+# NUL-delimited input, byte-exact reads and writes). POSIX awk guarantees neither,
+# and BSD awk — what macOS ships — differs exactly there, so a missing gawk DENIES
+# the push instead of degrading to an awk that could call a byte-misaligned stream
+# clean. There is no fallback and nothing is vendored; install gawk.
+#
 # NOT SCANNED, and not silently passed either:
 #  1. the working tree and the index. A secret that is staged but not committed
 #     is not part of this push; the push that commits it is when it gets caught.
@@ -218,6 +224,17 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   pushed="$pushed$local_sha|"
 done
 [ -n "$pushed" ] || exit 0
+
+# 展开 blob 流是 gawk 专属的活：切分靠 RS="\0"，保真靠逐字节读写，POSIX awk 两者都不保证
+# —— 而 macOS（install.sh 的目标之一）自带的是 BSD awk，不是 gawk。没有降级方案：普通
+# awk 拆错字节流，扫描器就会对着错位的内容报"干净"，那正是这个钩子存在的理由被推翻。
+# 存在性必须**实证**：PATH 上有个叫 gawk 的东西不等于它能跑（shim、半装、坏二进制在这条
+# 路上和"不存在"一样致命），所以这里跑一次最小程序，rc 非 0 就拒并点名它。
+gawk_probe=$(gawk 'BEGIN { RS = "\0" } END { exit 0 }' </dev/null 2>&1)
+gawk_rc=$?
+if [ "$gawk_rc" -ne 0 ]; then
+  deny "gawk is required to expand the pushed tree for scanning (byte-exact blob split, RS=\"\\0\"), and it is not usable here (rc=$gawk_rc: ${gawk_probe:-no output}); macOS ships BSD awk, not gawk — install gawk, there is no fallback"
+fi
 
 root=$(fa_repo_root) || deny "cannot resolve the repository root"
 tmp=$(mktemp -d) || deny "cannot create a scratch dir (TMPDIR=${TMPDIR:-unset})"
