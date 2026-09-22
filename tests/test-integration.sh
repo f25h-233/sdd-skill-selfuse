@@ -231,14 +231,21 @@ t_begin "集成: bundle 里没有 gap.txt（drill 通过不等于内容齐全）
 head_now=$(git -C "$repo" rev-parse HEAD)
 ( cd "$repo" && fa_backup_create "$gap_dest" "gap" ) >/dev/null 2>&1
 ( cd "$repo" && fa_backup_drill "$gap_dest/gap.bundle" "$gap_dest/dr" "$head_now" >/dev/null 2>&1 ); assert_exit 0 "$?"
+t_begin "集成: 演练成功之后不留下克隆（否则 tier 里永久多一份完整拷贝）"
 # 计划原文写的是 "$gap_dest/dr/gap.txt"。fa_backup_drill 把仓库 clone 到
-# "$tmpdir/drill"，即这里的 "$gap_dest/dr/drill" —— 照抄原文的话，这条断言查的是一个
-# **永远不存在**的路径，恒真（G13 的空断言）。按实际路径断言。
-assert_no_file "$gap_dest/dr/drill/gap.txt"
-t_begin '集成: 演练出来的树是真实的（否则上面那条「没有 gap.txt」是空断言）'
-# 正向对照：drill 产出的树里必须有已提交的文件，否则"里面没有 gap.txt"可能只是
-# 因为那棵树是空的（clone 没产出内容）。
-assert_file "$gap_dest/dr/drill/test_x.py"
+# "$tmpdir/drill" —— 照抄原文的话，那条断言查的是一个**永远不存在**的路径，恒真
+# （G13 的空断言）。而 drill 现在成功后会清场（2026-09-22：一次演练把 tier 从
+# 58 880 KB 抬到 117 776 KB，且此后一直留着），所以改成两条各自独立的断言：
+# 落点被清掉，以及"树是真实的"由测试**自己** clone 一份来查。
+assert_no_file "$gap_dest/dr/drill"
+t_begin '集成: bundle 里没有 gap.txt（drill 通过不等于内容齐全）'
+gap_clone="$gap_dest/clone"
+rm -rf "$gap_clone"
+( git clone --quiet "$gap_dest/gap.bundle" "$gap_clone" ) >/dev/null 2>&1
+assert_no_file "$gap_clone/gap.txt"
+t_begin '集成: 那棵树是真实的（否则上面那条「没有 gap.txt」是空断言）'
+# 正向对照：树里必须有已提交的文件，否则"没有 gap.txt"可能只是因为那棵树是空的。
+assert_file "$gap_clone/test_x.py"
 t_begin "集成: wip 把 gap.txt 找回来了（两条合起来才是完整工作状态）"
 ( cd "$repo" && fa_wip_restore "$gap_dest" "gap" "$repo" ) >/dev/null 2>&1
 assert_file "$repo/gap.txt"

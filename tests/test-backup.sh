@@ -103,6 +103,17 @@ t_begin "fa_backup_drill: HEAD 不符 exit 6"
 t_begin "fa_backup_drill: 不存在的 bundle exit 6"
 ( cd "$repo" && fa_backup_drill "$dest/none.bundle" "$(fa_tmp)" "$head_sha" >/dev/null 2>&1 ); assert_exit 6 "$?"
 
+t_begin "fa_backup_drill: 成功之后不在演练目录里留下克隆（tier 里不再多一份完整拷贝）"
+# 演练落点由调用方给，而三个调用方给的都是 tier 目录之内（prepare: <tier>/drill、
+# preflight: <tier>/pf-drill）—— 留着它就是永久多一份拷贝。这里的 $d2 用变量接住
+# （"$(fa_tmp)" 每次都是新目录，拿它没法断言）。
+d2=$(fa_tmp)
+out=$( cd "$repo" && fa_backup_drill "$dest/b1.bundle" "$d2" "$head_sha" ); rc=$?
+assert_exit 0 "$rc"
+assert_eq "$out" "$head_sha"          # 正面控制：它确实演练了（不是没跑就返回 0）
+assert_no_file "$d2/drill"
+assert_file "$dest/b1.bundle"        # 反面控制：删的是演练的克隆，不是备份本身
+
 # ---------- latest / age ----------
 sleep 1
 ( cd "$repo" && printf 'two\n' > two.txt && git add -A && git commit -qm two ) >/dev/null 2>&1

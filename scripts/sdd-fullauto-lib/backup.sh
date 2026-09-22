@@ -71,6 +71,13 @@ fa_backup_drill() {
   git -C "$tmpdir/drill" fsck --full >/dev/null 2>&1 || return 6
   got=$(git -C "$tmpdir/drill" rev-parse HEAD 2>/dev/null) || return 6
   [ "$got" = "$want" ] || return 6
+  # 成功即清场。演练的落点由调用方给，而三个调用方给的都是 **tier 目录之内**
+  # （prepare: <tier>/drill、preflight: <tier>/pf-drill）—— 留着它就等于在 tier 里
+  # 多出一份完整拷贝，而且是永久的（实测：一次演练把 tier 从 58 880 KB 抬到
+  # 117 776 KB）。本机 C:/D: 长期在 96–98%，翻倍的备份是实打实的代价。
+  # **失败时保留现场**：那时的克隆是诊断材料（成因也已经由 _fa_drill_note 说出来了）。
+  # 只删我们自己建的那一层（$tmpdir/drill），调用方给的暂存目录一律不动。
+  rm -rf "$tmpdir/drill" 2>/dev/null
   printf '%s\n' "$got"
   return 0
 }
@@ -144,6 +151,8 @@ fa_mirror_drill() {
     _fa_drill_note "the clone checked out an EMPTY working tree (only .git/) — the mirror's HEAD points at a ref that does not exist; git prints 'remote HEAD refers to nonexistent ref' and still exits 0"
     return 6
   fi
+  # 成功即清场，理由与 fa_backup_drill 同（调用方给的落点在 tier 目录之内）。
+  rm -rf "$tmpdir/drill" 2>/dev/null
   printf '%s\n' "$got"
   return 0
 }
@@ -182,6 +191,9 @@ fa_backup_probe() {
     _fa_drill_note "bundle probe: the clone checked out an EMPTY working tree: ${bundle##*/}"
     return 6
   fi
+  # 成功即清场。audit 每天早上都会探一次，落点是 <tier2>/probe（tier 目录之内）：
+  # 不删就是每天在 tier 里留一份完整拷贝。与 fa_backup_drill 同一裁决。
+  rm -rf "$tmpdir/probe" 2>/dev/null
   printf '%s\n' "$got"
   return 0
 }
