@@ -10,6 +10,7 @@ description: Spec-Driven Development（SDD）——经 M1–Mx 多轮实战验�
 **为什么有效（M1–Mx 三轮验证的战绩，这是本 skill 的存在理由）：**
 - 计划文本的缺陷不可怕——审查层会抓；可怕的是没有审查层。单 implementer 直跑会在冒烟当场崩。
 - 实战数字：M1 抓计划缺陷 14 处+边界裂缝 5 处；M2 抓 6+4+1 处；M3 抓 implementer 自抓 10+ 处、reviewer 抓 Critical 1+Important 2、冒烟抓 1。每轮 50→86→139 passed，全部当天闭环。
+- ⚠️ 但"抓 N 处"是**审查层的产出量，不是计划层的质量证明**——反过来读才对：下游要抓的越多，说明计划层留下的缺口越大。审查层替计划层补漏，代价是往返；所以阶段①要多一道对外的接口核对（见「计划审核」），而不是给同一个对象再加一层审查。
 - 核心机制 = **计划含完整代码（implementer 变转录工）+ 每任务双层审查 + 有界 fix loop + 冒烟出口 + ledger 恢复地图**。
 
 ## 全流程总览（六阶段）
@@ -54,6 +55,23 @@ description: Spec-Driven Development（SDD）——经 M1–Mx 多轮实战验�
 
 **计划写不好的代价**：implementer 在实现中反复发现计划缺陷（M3 实测每任务 1-3 处），虽然审查层兜得住，但每处都是往返。逃逸舱 + 完整代码显著减少往返。**wave 模式下计划缺陷的代价翻倍**——缺陷会同时漂移、互相矛盾（见 wave 节），所以 wave 对计划质量要求更高。
 
+### 计划审核（计划 vs 仓库，只审接口）
+
+计划自审之后、进阶段②之前，派一个便宜 reviewer **只做两件事**：
+
+1. 每条 `Consumes` 在仓库里是否真实存在，签名/字段名/返回类型是否与计划写的一致
+2. 任务之间的 `Produces → Consumes` 是否对得上（含 spec 的 Interfaces 声明）
+
+**不审**正文措辞、代码质量、任务拆解是否合理，也不看任何 diff。输出 ≤10 行：不一致清单 + 每条带 `文件:行` 证据；全一致就回一行 `Plan-audit: OK`。结论入 ledger。
+
+**与 pre-flight 的分工**：pre-flight 查计划**内部**（任务对之间、共享文件）的一致性；这道审核查计划**外部**（对仓库现状）的一致性。两者不重叠，谁都不替代谁。
+
+**为什么只审这一块**：计划其余部分写错了，实现时会被测试和任务审查当场撞出来——测试跑不过，reviewer 拿 brief 对照能看见。**唯独从现有代码反推出来的接口契约，整条链没有人会去质疑它**：implementer 照抄、reviewer 拿同一份 brief 对照、冒烟验的是计划自己定的出口标准。这是唯一一个能"全链一致地错"的入口。
+
+**反推来的接口先标 `[待核]`**：计划里凡是从现有代码反读的签名、字段、行为，先按假设写并标 `[待核]`，审核拿到证据后改成确定值。审完仍是 `[待核]` 的，就是计划的已知未知——写进 ledger，别让它冒充事实。
+
+**成本**：一次 dispatch，不读 diff，不派下游，比一个任务的审查便宜一个量级；换来的是把"接口读错"从冒烟阶段提前到开工前。默认 haiku，接口块超过 10 条或跨模块时用 sonnet。
+
 ---
 
 ## 阶段② 任务执行（三种模式）
@@ -61,7 +79,7 @@ description: Spec-Driven Development（SDD）——经 M1–Mx 多轮实战验�
 ### 前置（一次性的 Setup，三种模式共用）
 
 - **workspace**：`bash <SDD>/scripts/sdd-workspace <计划路径>` → 打印本计划的目录（`.superpowers/sdd/<计划名>/`，git-ignored），存放 ledger/brief/报告/review-package。每计划独立目录，互不串读。
-- **ledger**：`<workspace>/progress.md`，首行 `# SDD ledger — plan: <计划路径>`，第二行 `Mode: pipeline|wave|worktree`。ledger 是恢复地图——会话压缩后靠它 + `git log` 续跑，绝不重派已完成任务。
+- **ledger**：`<workspace>/progress.md`，首行 `# SDD ledger — plan: <计划路径>`，第二行 `Mode: pipeline|wave|worktree`，第三行 `Findings: Critical n / Important n / Minor n`（每轮裁决后累加）。ledger 是恢复地图——会话压缩后靠它 + `git log` 续跑，绝不重派已完成任务。
 - **pre-flight 扫描**（wave/worktree 必做，pipeline 做共享文件/接口一致性版）：
   - 读计划一次，扫描任务对（共享文件/接口）的一致性，写成表格入 ledger；发现问题当场裁决（Ruling）再开工
   - **写者表**（wave/worktree）：文件 → 写它的任务列表，从各任务 Touches 汇总。发现同一文件被多个任务写 → 拆波或标共享文件走顺序
@@ -83,7 +101,10 @@ task-brief → 派 implementer(N) → 【立即派 implementer(N+1)，同时】�
    - Minor → 不进 loop，入 ledger 延迟清单（`Task N: minor (deferred): 一行`），最终 review triage
    - Critical/Important → 进 fix loop
    - ⚠️（无法从 diff 验证的项）→ controller 亲自核实（controller 持有计划与跨任务上下文），确认是缺口则按 failed spec 处理
-   - finding 与计划文本冲突 → **controller 裁决**（spec 是权威，计划是论证），Ruling 入 ledger 再动
+   - finding 与计划文本冲突 → **controller 裁决**，先分类型再裁：
+     - **需求意图冲突**（要做什么／验收什么／边界在哪）→ **spec 为准**，计划是论证
+     - **事实性陈述冲突**（现有接口、当前行为、依赖版本、文件路径、测试现状）→ **证据为准**——按仓库现状／测试输出／运行结果修正计划文本。**"spec 是权威"覆盖的是意图，不是它顺带写下的那些事实**
+     - 两种情况都要 Ruling 入 ledger，且**必须带依据**（`文件:行` 或命令输出）。只写结论不写依据的 Ruling 不算数
 
 ### 模式 B：wave —— 依赖分波并行
 
@@ -133,6 +154,14 @@ task-brief → 派 implementer(N) → 【立即派 implementer(N+1)，同时】�
 | scoped re-reviewer | haiku/sonnet | 小 fix diff 用 haiku |
 | **最终全分支 review** | **opus（最贵模型当最后一道门）** | 一次读完全分支 diff + triage 延迟清单 |
 | fix loop 4-5 轮 | 比卡住的 implementer 至少高一档 | fresh eyes + 能力提升一步到位 |
+
+### 审查预算按计数调档
+
+ledger 第三行的 `Critical / Important / Minor` 累计值，是审查层唯一的性价比度量——**发现数是产出量，不是价值量**：抓 20 条 Minor 不比抓 1 条 Critical 有效，前者只说明审查便宜。
+
+- **连续两轮 0 Critical 且 Minor 占 80% 以上** → 该层降档：task reviewer 换 haiku、波级窄审查并入任务级
+- **出现 Critical** → 先查这一层的**上游输入**（计划的接口块？brief 裁剪过头？Global Constraints 没列全？），再修代码。Critical 是输入质量的信号，不是"审查很努力"的证据
+- **里程碑收尾时回看一次**：全程 0 Critical 且计划审核 0 不一致 = 计划层稳了，下轮可以更薄；Critical 集中出现在同一类任务上 = 计划模板的缺陷，不是那几个任务运气差
 
 ---
 
@@ -294,3 +323,5 @@ claude -p --permission-mode dontAsk --max-budget-usd <N> --max-turns <M>
 | "并行反正快，先跑了再说" | 打架率 p 高时并行倒亏（fix loop 串行化吃掉收益）——第一波小试，实测 p 再放宽 |
 | "越界改一个文件而已"（波内） | wave 逃逸舱收紧：停下报告等裁决，或移出本波 |
 | "wave 不行就上 worktree"（无脑） | worktree 是"不敢并行但想并行"的答案，但 merge 有开销——先修计划再谈并行 |
+| "计划里写的接口还能有错？" | 从代码反推的接口是唯一没人会质疑的一环——implementer 照抄、reviewer 对照同一份 brief、冒烟验计划自己定的标准。不审它，就是全链一致地错 |
+| "这条 Minor 也抓到了，说明审查有效" | 计数看结构不看总数：连续全 Minor = 该降档了；出现 Critical = 该查上游输入了 |

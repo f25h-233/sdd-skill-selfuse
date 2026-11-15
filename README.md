@@ -137,6 +137,7 @@ GitHub fork 隔离层在 M2（`prepare` 不建 fork 也不建 PAT——GitHub �
 - **Dependencies / Touches 声明**（wave/worktree 必填）：前置任务 + 本任务将写的全部文件——并行模式的边界契约，写者表与聚合点机械检测靠它
 - **Global Constraints**：项目级硬约束逐行列出，reviewer 拿它当注意力透镜
 - **自审三件套**：spec 覆盖对照表、占位符扫描（TBD/TODO/悬空 stub）、跨任务签名一致性
+- **计划审核（只审接口）**：计划写完、进阶段②之前，派一个便宜 reviewer 核两件事——每条 `Consumes` 在仓库里是否真实存在且签名一致、任务间 `Produces → Consumes` 是否对齐。不审措辞、不审代码、不看 diff；输出不一致清单 + `文件:行` 证据。pre-flight 查计划**内部**，这道审核查计划**对仓库现状**，两者不重叠
 
 ### 阶段② 任务执行（pipeline 闭环；wave/worktree 见 SKILL.md）
 
@@ -144,7 +145,7 @@ GitHub fork 隔离层在 M2（`prepare` 不建 fork 也不建 PAT——GitHub �
 task-brief → 派 implementer(N) → 【立即派 implementer(N+1)，同时】→ 收报告 → review-package → 派 reviewer → 裁决 findings → 闭环
 ```
 
-- **ledger**：`.superpowers/sdd/<计划名>/progress.md`——恢复地图（含 Mode 行），会话压缩后靠它 + `git log` 续跑，绝不重派已完成任务
+- **ledger**：`.superpowers/sdd/<计划名>/progress.md`——恢复地图（含 Mode 行 + `Findings: Critical/Important/Minor` 计数行），会话压缩后靠它 + `git log` 续跑，绝不重派已完成任务。计数用来调审查预算：连续全 Minor 就降档，出现 Critical 就回头查计划层的输入
 - **双裁决**：Spec ✅/❌ + Task quality Approved/Needs changes，findings 带 Severity（Critical/Important/Minor/⚠️）
 - **有界 fix loop**：1-3 轮 resume 原 implementer；4-5 轮换更强模型 + fresh implementer；5 轮 breaker 停派，controller 逐条裁决
 - **controller 永不亲手修**——上下文保持干净，修复必须过审查
