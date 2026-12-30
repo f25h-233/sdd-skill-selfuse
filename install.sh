@@ -14,6 +14,7 @@ cp -r "$SCRIPT_DIR/scripts" "$DEST/"
 # git 从不记录 exec 位），clone 出来的脚本在 macOS/Linux 上默认不可执行。
 chmod +x "$DEST"/scripts/sdd-workspace \
          "$DEST"/scripts/task-brief \
+         "$DEST"/scripts/oracle-brief \
          "$DEST"/scripts/review-package 2>/dev/null || true
 
 echo "✅ Installed to $DEST"

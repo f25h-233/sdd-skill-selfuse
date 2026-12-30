@@ -1,8 +1,8 @@
 # SDD — Spec-Driven Development for Claude Code
 
-将中大型开发任务拆解为「写含完整代码的计划 → subagent 逐任务实现 → 双层审查 → 冒烟验证 → 记忆埋点」的流水线编排技能。
+将中大型开发任务拆解为「写含完整代码的计划 → 接口审核与盲写断言预埋 → subagent 逐任务实现 → 双层审查 → 冒烟验证 → 记忆埋点」的流水线编排技能。
 
-核心思路是把实现者变成按计划转录的 worker，把判断和纠偏工作留给独立审查层，controller 只负责调度与裁决。
+核心思路是把实现者变成按计划转录的 worker，用独立盲写的预埋断言在开工前冻结验收球门，把判断和纠偏工作留给独立审查层，controller 只负责调度与裁决。
 
 ## 适用条件
 
@@ -37,15 +37,17 @@
 
 - **计划含完整代码**：每个 Step 给出可直接落地的实现，减少 implementer 的自由发挥空间；任务间通过 `Interfaces`（`Consumes` / `Produces`）与 `Dependencies` / `Touches` 声明边界。
 - **计划审核**：进阶段②前，由轻量 reviewer 核对 `Consumes` 在仓库中的真实签名及任务间接口对齐。
-- **进度账本（ledger）**：状态保存在 `.superpowers/sdd/<计划名>/progress.md`，包含模式与 `Findings` 计数，会话压缩后结合 `git log` 断点续跑。
+- **盲写断言预埋（Oracle）**：Setup 记下 `MILESTONE_BASE` 后，用 `scripts/oracle-brief` 物理剥离计划中的实现代码，由独立 `sonnet` 子代理仅凭 spec、`Interfaces` 与 `Global Constraints` 预埋按任务分文件的验收/契约断言（`tests/acceptance/gate_task_<N>.*`、`gate_exit.*`）及编译型语言的 `SDD_STUB(task-N)` 空桩。implementer 窗内必跑绿且默认禁改；修订须走 controller `Assertion Ruling` 单次豁免并记入 `amended` 计数。
+- **进度账本（ledger）**：状态保存在 `.superpowers/sdd/<计划名>/progress.md`，包含模式、`Findings` 与 `Assertions` 计数，会话压缩后结合 `git log` 断点续跑。
 - **双裁决与有界修复**：每任务必须通过 Spec ✅/❌ 与 Task quality 审查；1–3 轮 resume 原 implementer，4–5 轮升级模型并换 fresh implementer，5 轮触发 breaker 由 controller 裁决。
 - **冒烟先能红**：修 bug / 补能力类里程碑，先验证旧状态确实失败，再验证新状态通过，避免只拿到形状证据。
 - **硬性纪律**：
   1. 不跳过任务审查，缺双裁决视为未完成。
   2. controller 不亲手修 findings，修复必须派 fix agent 并过 scoped re-review。
   3. 不静默丢弃 finding，每条裁决记入 ledger；Minor 记入延迟清单，在最终审查统一 triage。
-  4. 最终全分支 review 使用 `opus` 一次通读 diff，findings 由单个 fix agent 集中修复后再做一次 scoped re-review。
-  5. `scripts/` 下的 workspace 工具必须从仓库根目录调用。
+  4. 最终全分支 review 使用 `opus` 一次通读 `MILESTONE_BASE..HEAD` diff（含预埋断言），findings 由单个 fix agent 集中修复后再做一次 scoped re-review。
+  5. 预埋断言无 `Assertion Ruling` 禁改、交卷禁残留本任务 `SDD_STUB`（由 `scripts/review-package` 机械显影告警），验收输出只认 `passed >= 1` 且 `ignored/skipped == 0`。
+  6. `scripts/` 下的 workspace 工具必须从仓库根目录调用。
 
 ## 依赖
 

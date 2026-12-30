@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Extract a code-blind brief from an implementation plan for the Oracle
+# assertion-preburying subagent: plan preamble (Global Constraints, overview)
+# plus each task's header metadata (Dependencies, Touches, Interfaces) up to
+# its first implementation step ("Step 1" / "步骤 1").
+#
+# Physical isolation guarantee: task implementation steps and code blocks never
+# enter the output file, so the Oracle never needs the raw plan path. Fails
+# closed if any matched task lacks a Step 1 boundary (refusing to leak code) or
+# if no Interfaces/Consumes/Produces declarations are found.
+#
+# Usage: oracle-brief PLAN_FILE [OUTFILE]
+# Default OUTFILE: <repo-root>/.superpowers/sdd/<plan-basename>/oracle-brief.md
+set -euo pipefail
+
+if [ $# -lt 1 ] || [ $# -gt 2 ]; then
+  echo "usage: oracle-brief PLAN_FILE [OUTFILE]" >&2
+  exit 2
+fi
+
+plan=$1
+[ -f "$plan" ] || { echo "no such plan file: $plan" >&2; exit 2; }
+
+if [ $# -eq 2 ]; then
+  out=$2
+else
+  dir=$("$(cd "$(dirname "$0")" && pwd)/sdd-workspace" "$plan")
+  out="$dir/oracle-brief.md"
+fi
+
+# SDD_MILESTONE env var (optional): restrict milestone-style titles, e.g. SDD_MILESTONE=M3
+# matches "M3-T<N>" tasks only while still keeping the global plan preamble.
+ms=${SDD_MILESTONE:-}
+tmp="${out}.tmp.$$"
+trap 'rm -f "$tmp"' EXIT
+
+awk -v ms="$ms" '
+  {
+    line = $0
+    sub(/\r$/, "", line)
+  }
+  line ~ /^ ? ? ?````*/ {
+    match(line, /````*/)
+    ticks = RLENGTH
+    if (!infence) {
+      infence = 1
+      fence_len = ticks
+    } else if (ticks >= fence_len && line ~ /^ ? ? ?`+[ \t]*$/) {
+      infence = 0
+      fence_len = 0
+    }
+  }
+  !infence && line ~ /^#+[ \t]+(Task[ \t]+[0-9]+|M[0-9]+[ \t]*-[ \t]*T[0-9]+)/ {
+    if (intask && !cut_in_task) {
+      unguarded = (unguarded == "" ? cur_heading : unguarded "; " cur_heading)
+    }
+    seen_any_task = 1
+    if (ms != "" && line !~ ("^#+[ \t]+" ms "[ \t]*-[ \t]*T")) {
+      intask = 0
+      next
+    }
+    intask = 1
+    cut_in_task = 0
+    cur_heading = line
+    tasks_matched++
+    print line
+    next
+  }
+  !seen_any_task {
+    if (line ~ /(Interfaces|Consumes|Produces)/) has_iface = 1
+    print line
+    next
+  }
+  intask && !cut_in_task {
+    if (!infence && line ~ /^[ \t]*([-*+][ \t]+(\[[ xX]\][ \t]+)?)?(#+[ \t]+)?(\*\*|__)?([Ss][Tt][Ee][Pp][ \t]+1|步骤[ \t]*1)([^0-9]|$)/) {
+      cut_in_task = 1
+      print "_[implementation steps stripped by oracle-brief]_"
+      print ""
+      next
+    }
+    if (line ~ /(Interfaces|Consumes|Produces)/) has_iface = 1
+    print line
+  }
+  END {
+    if (intask && !cut_in_task) {
+      unguarded = (unguarded == "" ? cur_heading : unguarded "; " cur_heading)
+    }
+    if (tasks_matched + 0 == 0) {
+      print "oracle-brief: no matching task headings found in plan" > "/dev/stderr"
+      exit 3
+    }
+    if (unguarded != "") {
+      print "oracle-brief: task missing Step 1 boundary (refusing to leak implementation code): " unguarded > "/dev/stderr"
+      exit 4
+    }
+    if (has_iface + 0 == 0) {
+      print "oracle-brief: no Interfaces/Consumes/Produces declarations found in extracted brief" > "/dev/stderr"
+      exit 3
+    }
+  }
+' "$plan" > "$tmp"
+
+mv "$tmp" "$out"
+echo "wrote ${out}: $(wc -l < "$out" | tr -d ' ') lines"
